@@ -1154,12 +1154,34 @@ previous_deployment_exists
 
     assert run_probe().returncode != 0
     existing.write_text("waterfall-frontend\n", encoding="utf-8")
+    assert run_probe().returncode != 0
+    existing.write_text(
+        "waterfall-backend\nwaterfall-frontend\nwaterfall-watchdog\n",
+        encoding="utf-8",
+    )
     assert run_probe().returncode == 0
     existing.unlink()
     (state_dir / "last-successful-deploy.txt").write_text(
         "revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", encoding="utf-8"
     )
     assert run_probe().returncode == 0
+
+
+def test_first_deploy_rollback_restores_database_after_failed_migration() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    rollback = text.split("rollback_previous_revision() {", maxsplit=1)[1].split(
+        "terminate_with_cleanup() {", maxsplit=1
+    )[0]
+    empty_branch_index = rollback.index('[[ -z "$PREVIOUS_SHA" ]]')
+    restore_index = rollback.index("restore_database_backup", empty_branch_index)
+    activate_index = rollback.index("activate_rollback_image_override")
+    assert empty_branch_index < restore_index < activate_index
+    first_branch = rollback[empty_branch_index:activate_index]
+    assert '[[ "$MIGRATION_MAY_HAVE_MUTATED" -eq 1 ]]' in first_branch
+    assert (
+        "first deployment database restored from certified pre-migration backup"
+        in first_branch
+    )
 
 
 def test_successful_deploy_promotes_immutable_image_override_for_systemd_restarts() -> None:

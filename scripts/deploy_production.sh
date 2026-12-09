@@ -488,13 +488,18 @@ build_revision() {
 
 previous_deployment_exists() {
   local container certificate
-  for container in waterfall-backend waterfall-frontend waterfall-watchdog; do
-    if docker inspect "$container" >/dev/null 2>&1; then
-      return 0
-    fi
-  done
   certificate="${STATE_DIR}/last-successful-deploy.txt"
-  [[ -f "$certificate" ]]
+  if [[ -f "$certificate" ]]; then
+    return 0
+  fi
+  # Without a success certificate, only a complete set of app containers
+  # counts as a previous deployment: a failed first deploy can leave a
+  # single orphaned container behind, and that must not divert the retry
+  # into rollback pinning.
+  for container in waterfall-backend waterfall-frontend waterfall-watchdog; do
+    docker inspect "$container" >/dev/null 2>&1 || return 1
+  done
+  return 0
 }
 
 resolve_previous_revision() {
@@ -712,7 +717,19 @@ previous_revision_accepts_current_schema() {
 rollback_previous_revision() {
   [[ "$ROLLBACK_ACTIVE" -eq 0 ]] || return 1
   ROLLBACK_ACTIVE=1
-  [[ -n "$PREVIOUS_SHA" ]] || return 1
+  if [[ -z "$PREVIOUS_SHA" ]]; then
+    # First deployment: there is no previous revision to roll back to, but a
+    # failed migration must still restore the certified pre-migration backup
+    # instead of leaving the database partially migrated.
+    if [[ "$MIGRATION_MAY_HAVE_MUTATED" -eq 1 ]]; then
+      if restore_database_backup; then
+        log "first deployment database restored from certified pre-migration backup; no previous revision to roll back to"
+      else
+        log "first deployment database restore failed; certified pre-migration backup retained at ${DB_BACKUP:-unavailable}"
+      fi
+    fi
+    return 1
+  fi
   activate_rollback_image_override || return 1
 
   if [[ "$MIGRATION_MAY_HAVE_MUTATED" -eq 1 ]]; then
