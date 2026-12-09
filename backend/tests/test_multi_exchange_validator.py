@@ -839,3 +839,142 @@ async def test_validator_okx_rest_liquidations_fail_closed_on_empty_window():
 
     assert "liquidation_flow" not in metrics
     assert "liquidations" not in metrics["data_sources"]
+
+
+# --- Phase 3: trade-plan circular dependency (2026-12-09) ---
+# The attach gate used to admit only PRE-TRIGGER / ARMED / TRIGGERED, but the
+# valid path's _suggested_status never returns FUEL-RICH or PRE-TRIGGER, so a
+# candidate for ENTRY READY never got a plan built. The gate now admits
+# FUEL-RICH too, and the valid path attaches with the observational status
+# when the returned status is WATCH. No gate, threshold, or locked risk rule
+# changes: this is ordering only.
+
+
+def _attach_fixture(history=None):
+    instance = validator()
+    instance.position_calculator = PositionCalculator()
+    if history is None:
+        history = [
+            [1_788_000_000_000 + i * 300_000, 100.0, 101.0, 99.0, 100.0, 1_000.0]
+            for i in range(30)
+        ]
+    candle_results = {"source_capture": {"primary_closed_ohlcv": {"5m": history}}}
+    microstructure = {
+        "best_bid": 100.0,
+        "best_ask": 100.1,
+        "entry_slippage_pct": 0.05,
+        "exit_slippage_pct": 0.05,
+    }
+    market_info = {
+        "precision": {"price": 0.01, "amount": 0.001},
+        "contractSize": 1.0,
+        "limits": {"cost": {"min": 5.0}},
+    }
+    return instance, candle_results, microstructure, market_info
+
+
+def _attach(instance, metrics, status, candle_results, microstructure, market_info):
+    return instance._attach_position_setup_from_capture(
+        metrics,
+        status=status,
+        candle_results=candle_results,
+        ticker={"last": 100.0},
+        microstructure=microstructure,
+        market_info=market_info,
+    )
+
+
+def test_attach_position_setup_fuel_rich_attaches_valid_plan():
+    instance, candle_results, microstructure, market_info = _attach_fixture()
+    metrics: dict = {}
+    returned = _attach(
+        instance, metrics, "FUEL-RICH", candle_results, microstructure, market_info
+    )
+    assert returned == "FUEL-RICH"
+    setup = metrics["position_setup"]
+    assert setup["status"] == "READY"
+    for key in ("entry_price", "stop_loss", "take_profit_1", "take_profit_2"):
+        value = setup[key]
+        assert isinstance(value, (int, float)) and not isinstance(value, bool)
+        assert value > 0
+
+
+def test_attach_position_setup_watch_attaches_nothing():
+    instance, candle_results, microstructure, market_info = _attach_fixture()
+    metrics: dict = {}
+    returned = _attach(
+        instance, metrics, "WATCH", candle_results, microstructure, market_info
+    )
+    assert returned == "WATCH"
+    assert "position_setup" not in metrics
+
+
+def test_attach_position_setup_pre_trigger_attaches():
+    instance, candle_results, microstructure, market_info = _attach_fixture()
+    metrics: dict = {}
+    returned = _attach(
+        instance, metrics, "PRE-TRIGGER", candle_results, microstructure, market_info
+    )
+    assert returned == "PRE-TRIGGER"
+    assert metrics["position_setup"]["status"] == "READY"
+
+
+def test_attach_position_setup_armed_rejected_demotes_to_watch():
+    instance, candle_results, microstructure, market_info = _attach_fixture(history=[])
+    metrics: dict = {}
+    returned = _attach(
+        instance, metrics, "ARMED", candle_results, microstructure, market_info
+    )
+    assert returned == "WATCH"
+    assert metrics["position_setup"]["status"].startswith("REJECTED")
+
+
+def test_attach_position_setup_fuel_rich_empty_history_no_demotion_and_no_trade_plan():
+    instance, candle_results, microstructure, market_info = _attach_fixture(history=[])
+    metrics: dict = {}
+    returned = _attach(
+        instance, metrics, "FUEL-RICH", candle_results, microstructure, market_info
+    )
+    assert returned == "FUEL-RICH"
+    assert metrics["position_setup"]["status"].startswith("REJECTED")
+    packet = build_entry_decision(
+        metrics,
+        "WATCH",
+        evaluated_at=1_788_000_000,
+        analysis_age_seconds=10.0,
+        reference_age_seconds=3.0,
+    )
+    assert "TRADE_PLAN_UNAVAILABLE" in packet["reason_codes"]
+    assert packet["trade_plan"] is None
+
+
+def test_attached_valid_plan_removes_trade_plan_unavailable():
+    instance, candle_results, microstructure, market_info = _attach_fixture()
+    metrics: dict = {}
+    _attach(
+        instance, metrics, "FUEL-RICH", candle_results, microstructure, market_info
+    )
+    packet = build_entry_decision(
+        metrics,
+        "WATCH",
+        evaluated_at=1_788_000_000,
+        analysis_age_seconds=10.0,
+        reference_age_seconds=3.0,
+    )
+    assert "TRADE_PLAN_UNAVAILABLE" not in packet["reason_codes"]
+    assert packet["trade_plan"] is not None
+    assert packet["trade_plan"]["entry_price"] == metrics["position_setup"]["entry_price"]
+
+
+def test_observational_status_maps_hype_stages():
+    assert (
+        MultiExchangeValidator._observational_status({"hype": True, "damage": True})
+        == "PRE-TRIGGER"
+    )
+    assert (
+        MultiExchangeValidator._observational_status({"hype": True, "setup": True})
+        == "PRE-TRIGGER"
+    )
+    assert MultiExchangeValidator._observational_status({"hype": True}) == "FUEL-RICH"
+    assert MultiExchangeValidator._observational_status({}) == "WATCH"
+    assert MultiExchangeValidator._observational_status(None) == "WATCH"
