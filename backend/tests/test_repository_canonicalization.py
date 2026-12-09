@@ -161,11 +161,14 @@ def test_ollama_is_only_an_observational_advisory_dependency() -> None:
     assert offenders == []
 
     # The README exception is narrow: every Ollama mention there must be
-    # about the ollama_data volume setup step, not a runtime dependency.
+    # about the ollama_data volume setup step or the model seed command,
+    # not a runtime dependency.
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for line in readme.splitlines():
         if "ollama" in line.lower():
-            assert "ollama_data" in line.lower(), line
+            assert "ollama_data" in line.lower() or line.strip().startswith(
+                "docker compose exec ollama ollama pull"
+            ), line
 
 
 def test_tracked_files_can_use_export_manifest_without_git(tmp_path: Path) -> None:
