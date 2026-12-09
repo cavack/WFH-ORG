@@ -126,17 +126,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TESTED_BACKEND_IMAGE_DIGEST="$(docker image inspect waterfallhunter-waterfall-backend --format '{{.Id}}')"
-          TESTED_FRONTEND_IMAGE_DIGEST="$(docker image inspect waterfallhunter-frontend --format '{{.Id}}')"
-          TESTED_WATCHDOG_IMAGE_DIGEST="$(docker image inspect waterfallhunter-watchdog --format '{{.Id}}')"
-          for digest in "$TESTED_BACKEND_IMAGE_DIGEST" "$TESTED_FRONTEND_IMAGE_DIGEST" "$TESTED_WATCHDOG_IMAGE_DIGEST"; do
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid tested image digest" >&2; exit 1; }
-          done
           install -d -m 0755 ci-artifacts
           docker save -o ci-artifacts/wfh-tested-images.tar \
             waterfallhunter-waterfall-backend \
             waterfallhunter-frontend \
             waterfallhunter-watchdog
+          # Record the portable CONFIG digest of each tested image, derived
+          # from the saved tar's manifest.json. Docker's image ID is the
+          # OCI index digest when BuildKit provenance attestations are
+          # present, and the deploy verifier pins the config digest, so
+          # recording the image ID fails verification.
+          read -r TESTED_BACKEND_IMAGE_DIGEST TESTED_FRONTEND_IMAGE_DIGEST TESTED_WATCHDOG_IMAGE_DIGEST <<<"$(python3 scripts/ci_tested_image_digests.py --bundle ci-artifacts/wfh-tested-images.tar)"
+          for digest in "$TESTED_BACKEND_IMAGE_DIGEST" "$TESTED_FRONTEND_IMAGE_DIGEST" "$TESTED_WATCHDOG_IMAGE_DIGEST"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid tested image digest" >&2; exit 1; }
+          done
           BUNDLE_SHA256="$(sha256sum ci-artifacts/wfh-tested-images.tar | awk '{print $1}')"
           [[ "$BUNDLE_SHA256" =~ ^[0-9a-f]{64}$ ]]
           printf '%s  %s\n' "$BUNDLE_SHA256" wfh-tested-images.tar > ci-artifacts/wfh-tested-images.tar.sha256

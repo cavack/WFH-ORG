@@ -10,6 +10,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 VERIFIER = ROOT / "scripts/verify_ci_image_bundle.py"
+DIGEST_HELPER = ROOT / "scripts/ci_tested_image_digests.py"
+CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+
+TESTED_TAGS = (
+    "waterfallhunter-waterfall-backend",
+    "waterfallhunter-frontend",
+    "waterfallhunter-watchdog",
+)
 
 
 def _config(revision: str) -> bytes:
@@ -52,6 +60,108 @@ def _run(bundle: Path, revision: str, image: str, digest: str) -> subprocess.Com
         text=True,
         capture_output=True,
         check=False,
+    )
+
+
+def _run_many(bundle: Path, revision: str, expected: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run the verifier with one --image argument per tested image."""
+    command = [
+        sys.executable, str(VERIFIER),
+        "--allowed-root", str(bundle.parent),
+        "--bundle", str(bundle),
+        "--revision", revision,
+    ]
+    for image, digest in expected.items():
+        command += ["--image", f"{image}={digest}"]
+    return subprocess.run(
+        command, cwd=ROOT, text=True, capture_output=True, check=False,
+    )
+
+
+def _bundle_three(path: Path, revision: str) -> tuple[dict[str, str], str]:
+    """Create a three-image bundle and a fake OCI index digest.
+
+    Returns ({image name: config digest}, index digest). The index digest is
+    the sha256 of an OCI index document referencing the real manifests plus a
+    provenance attestation manifest — the value Docker's image ID
+    (``{{.Id}}``) records when BuildKit provenance attestations are present.
+    """
+    manifest: list[dict[str, object]] = []
+    digests: dict[str, str] = {}
+    index_manifests: list[dict[str, object]] = []
+    with tarfile.open(path, "w") as archive:
+        for image in TESTED_TAGS:
+            config = _config(revision)
+            digest = hashlib.sha256(config).hexdigest()
+            config_name = f"blobs/sha256/{digest}"
+            info = tarfile.TarInfo(config_name)
+            info.size = len(config)
+            archive.addfile(info, io.BytesIO(config))
+            manifest.append(
+                {"Config": config_name, "RepoTags": [f"{image}:latest"], "Layers": []}
+            )
+            digests[image] = f"sha256:{digest}"
+            index_manifests.append(
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": f"sha256:{digest}", "size": len(config)}
+            )
+        index_manifests.append(
+            {
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": "sha256:" + "d" * 64,
+                "size": 856,
+                "platform": {"architecture": "unknown", "os": "unknown"},
+                "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+            }
+        )
+        payload = json.dumps(manifest, separators=(",", ":")).encode()
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+    index = json.dumps(
+        {"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": index_manifests},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return digests, f"sha256:{hashlib.sha256(index).hexdigest()}"
+
+
+def test_ci_records_portable_config_digests_from_saved_bundle(tmp_path: Path) -> None:
+    """Derive config digests from the tar and verify the bundle with them."""
+    revision = "a" * 40
+    bundle = tmp_path / "images.tar"
+    expected, index_digest = _bundle_three(bundle, revision)
+    result = subprocess.run(
+        [sys.executable, str(DIGEST_HELPER), "--bundle", str(bundle)],
+        cwd=ROOT, text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    recorded = result.stdout.split()
+    assert recorded == [expected[image] for image in TESTED_TAGS]
+    assert index_digest not in recorded
+    verified = _run_many(bundle, revision, expected)
+    assert verified.returncode == 0, verified.stderr + verified.stdout
+
+
+def test_bundle_verifier_rejects_oci_index_digest(tmp_path: Path) -> None:
+    """Reject the image-ID/index digest CI used to record before this fix."""
+    revision = "a" * 40
+    bundle = tmp_path / "images.tar"
+    expected, index_digest = _bundle_three(bundle, revision)
+    assert index_digest != expected["waterfallhunter-waterfall-backend"]
+    result = _run(bundle, revision, "waterfallhunter-waterfall-backend", index_digest)
+    assert result.returncode != 0
+    assert "bundle config digest mismatch" in result.stdout
+
+
+def test_ci_recording_step_derives_digests_from_saved_bundle_not_image_id() -> None:
+    """Guard the exact regression: CI must not record Docker's image ID."""
+    container_job = CI_WORKFLOW.read_text(encoding="utf-8").split(
+        "\n  container-validation:\n", maxsplit=1
+    )[1].split("\n  repository-hygiene:\n", maxsplit=1)[0]
+    assert "scripts/ci_tested_image_digests.py" in container_job
+    assert "{{.Id}}" not in container_job
+    assert container_job.index("docker save") < container_job.index(
+        "ci_tested_image_digests.py"
     )
 
 
