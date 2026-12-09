@@ -760,3 +760,82 @@ async def test_cross_check_emits_bounded_runtime_diagnostics_on_unavailable_path
     assert runtime["outcome"] == "unavailable"
     assert runtime["stage_durations_seconds"]["microstructure"] >= 0.0
     assert runtime["stage_durations_seconds"]["total"] >= 0.0
+
+
+def test_direct_market_id_prefers_canonical_id_then_unified_symbol():
+    class Exchange:
+        markets = {"BTC/USDT:USDT": {"id": "BTCUSDT"}}
+
+    assert (
+        MultiExchangeValidator._direct_market_id(
+            [("binance", "BTC/USDT:USDT", Exchange())], "BTC/USDT:USDT"
+        )
+        == "BTCUSDT"
+    )
+    assert (
+        MultiExchangeValidator._direct_market_id([], "ALGO/USDT:USDT") == "ALGOUSDT"
+    )
+    assert MultiExchangeValidator._direct_market_id([], "BTC/USD") is None
+    assert MultiExchangeValidator._direct_market_id([], "") is None
+
+
+@pytest.mark.asyncio
+async def test_validator_attaches_okx_rest_liquidations_when_ws_flow_absent():
+    import time
+
+    from waterfallhunter.core.ws_streamer import WebSocketManager
+
+    instance = validator()
+    instance.ws_manager = WebSocketManager()
+    now = time.time()
+    event_ms = int((now - 30) * 1000)
+
+    class FakeDirect:
+        async def fetch_okx_liquidations(self, *, market_id):
+            assert market_id == "BTCUSDT"
+            return {
+                "available": True,
+                "events": [
+                    {
+                        "timestamp": event_ms,
+                        "side": "sell",
+                        "notional_usd": 19_200.0,
+                        "symbol": "BTC/USDT:USDT",
+                        "market_id": "BTCUSDT",
+                    }
+                ],
+                "unified_symbol": "BTC/USDT:USDT",
+            }
+
+    instance.direct_derivatives = FakeDirect()
+    metrics: dict = {"data_sources": {}}
+    await instance._attach_okx_rest_liquidation_flow(
+        metrics, mapped_symbol="BTC/USDT:USDT", now=now
+    )
+
+    flow = metrics["liquidation_flow"]
+    assert flow["available"] is True
+    assert flow["long_liquidation_notional_1m"] == 19_200.0
+    assert flow["events_observed_total"] == 1
+    assert metrics["data_sources"]["liquidations"] == "okx:public_rest"
+
+
+@pytest.mark.asyncio
+async def test_validator_okx_rest_liquidations_fail_closed_on_empty_window():
+    instance = validator()
+    from waterfallhunter.core.ws_streamer import WebSocketManager
+
+    instance.ws_manager = WebSocketManager()
+
+    class FakeDirect:
+        async def fetch_okx_liquidations(self, *, market_id):
+            return {"available": True, "events": [], "unified_symbol": "BTC/USDT:USDT"}
+
+    instance.direct_derivatives = FakeDirect()
+    metrics: dict = {"data_sources": {}}
+    await instance._attach_okx_rest_liquidation_flow(
+        metrics, mapped_symbol="BTC/USDT:USDT", now=1_700_000_000.0
+    )
+
+    assert "liquidation_flow" not in metrics
+    assert "liquidations" not in metrics["data_sources"]
