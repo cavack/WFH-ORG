@@ -1245,20 +1245,26 @@ def test_prometheus_static_ip_and_ollama_service() -> None:
     service on wfh-prod (verified across daemon restart, force-recreate,
     network recreate, full down/up, and a host-port change to 19090), so
     nginx proxies to the service's static application-network IP. The
-    application subnet is pinned because Docker auto-assigned it before and
-    it changed (172.18.0.0/16 -> 172.20.0.0/16) on the 2026-12-09 redeploy.
+    application subnet defaults to 172.20.0.0/16 because Docker auto-assigned
+    it before and it changed (172.18.0.0/16 -> 172.20.0.0/16) on the
+    2026-12-09 redeploy; WFH_APP_SUBNET / WFH_PROMETHEUS_IP override the
+    default together on a host where another Docker network already uses it.
     Ollama is the local AI advisory provider; its model already lives in
-    the host-owned ollama_data volume, so the volume must stay external.
+    the host-owned ollama_data volume, so the volume must stay external and
+    is provisioned before `docker compose up` instead.
     """
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     services = compose["services"]
 
-    # (a) Prometheus static IP + pinned application subnet.
+    # (a) Prometheus static IP + defaulted application subnet.
     app_ipam = compose["networks"]["application"]["ipam"]["config"]
-    assert {"subnet": "172.20.0.0/16"} in app_ipam
+    assert {"subnet": "${WFH_APP_SUBNET:-172.20.0.0/16}"} in app_ipam
     prometheus_networks = services["prometheus"]["networks"]
     assert isinstance(prometheus_networks, dict)
-    assert prometheus_networks["application"]["ipv4_address"] == "172.20.0.10"
+    assert (
+        prometheus_networks["application"]["ipv4_address"]
+        == "${WFH_PROMETHEUS_IP:-172.20.0.10}"
+    )
     assert services["prometheus"]["ports"] == ["127.0.0.1:9090:9090"]
 
     # (b) Nginx Prometheus proxy points at the static IP, not loopback.
@@ -1281,3 +1287,19 @@ def test_prometheus_static_ip_and_ollama_service() -> None:
     assert "ollama" in ollama["healthcheck"]["test"]
     assert "list" in ollama["healthcheck"]["test"]
     assert compose["volumes"]["ollama_data"]["external"] is True
+
+    # (d) The external ollama_data volume is provisioned before compose up,
+    # so a clean host does not fail on the missing external volume.
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    quick_start = readme.split(
+        "## Quick start with Docker Compose", maxsplit=1
+    )[1]
+    assert quick_start.index(
+        "docker volume create ollama_data"
+    ) < quick_start.index("docker compose up --build -d")
+    deploy = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "ensure_external_volumes() {" in deploy
+    assert "docker volume create ollama_data" in deploy
+    main_sequence = _main_deploy_sequence(deploy)
+    target_up = main_sequence.index("docker compose up -d")
+    assert main_sequence.rfind("ensure_external_volumes", 0, target_up) >= 0

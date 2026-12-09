@@ -179,7 +179,10 @@ services:
       start_period: 15s
     networks:
       application:
-        ipv4_address: 172.20.0.10
+        # Default static IP; override with WFH_PROMETHEUS_IP together with
+        # WFH_APP_SUBNET below. nginx proxies to this IP (see
+        # deploy/nginx/waterfallhunter.conf), so the two must match.
+        ipv4_address: ${WFH_PROMETHEUS_IP:-172.20.0.10}
     logging:
       driver: "json-file"
       options:
@@ -323,6 +326,9 @@ volumes:
   # Host-owned volume created by the manual Ollama container. It must stay
   # external so a compose-managed recreate keeps the pulled model instead
   # of creating a fresh project-scoped volume and re-downloading it.
+  # Provisioned before `docker compose up` by the README quick start and
+  # by scripts/deploy_production.sh (`docker volume create` is idempotent):
+  # Compose never creates an external volume, so a clean host fails without it.
   ollama_data:
     external: true
 
@@ -332,12 +338,15 @@ networks:
   application:
     driver: bridge
     internal: true
-    # Pinned so the Prometheus static IP below stays valid across network
-    # recreates. Docker auto-assigned this subnet before and it changed
-    # (172.18.0.0/16 -> 172.20.0.0/16) on the 2026-12-09 redeploy.
+    # Defaulted (not pinned) so the Prometheus static IP stays valid across
+    # network recreates. Docker auto-assigned this subnet before and it
+    # changed (172.18.0.0/16 -> 172.20.0.0/16) on the 2026-12-09 redeploy.
+    # Override with WFH_APP_SUBNET on a host where another Docker network
+    # already uses 172.20.0.0/16; the new subnet must still contain
+    # WFH_PROMETHEUS_IP (default 172.20.0.10).
     ipam:
       config:
-        - subnet: 172.20.0.0/16
+        - subnet: ${WFH_APP_SUBNET:-172.20.0.0/16}
   egress:
     driver: bridge
   alerting:
