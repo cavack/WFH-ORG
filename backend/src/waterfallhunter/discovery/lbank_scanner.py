@@ -154,6 +154,22 @@ class LBankCatalogScanner:
             float | None
         ) = None
 
+        # A single slow/failed LBank fetch must not decide backend health.
+        # On 2026-12-09 one ~8s withdrawConfigs stall left the backend
+        # degraded with catalog_age_seconds null because the startup fetch
+        # ran exactly once and never retried. Bounded retries first, then
+        # the DB-cached catalogue is the fallback.
+        self.catalog_fetch_max_attempts = 3
+
+        self.catalog_fetch_retry_delays_seconds = (
+            5.0,
+            15.0,
+        )
+
+        # True while active_candidates come from the DB-cached catalogue
+        # because the live fetch failed. Cleared by the next live refresh.
+        self.catalog_from_cache = False
+
         self.reference_ttl_seconds = 90.0
 
         self._reference_exchange = None
@@ -553,6 +569,204 @@ class LBankCatalogScanner:
             float(observed_at),
         )
 
+    async def _fetch_catalog_with_retries(
+        self,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetch the catalogue with bounded retries.
+
+        fetch_lbank_futures_symbols returns [] both when LBank fails and
+        when the catalogue is genuinely empty, so retry on any empty
+        result. The attempt count is bounded by
+        catalog_fetch_max_attempts; delays grow between attempts. The
+        caller falls back to the DB-cached catalogue when every attempt
+        comes back empty.
+        """
+        last_result: List[Dict[str, Any]] = []
+
+        for attempt in range(
+            1,
+            self.catalog_fetch_max_attempts + 1,
+        ):
+            result = (
+                await self
+                .fetch_lbank_futures_symbols()
+            )
+
+            if result:
+                if attempt > 1:
+                    logger.info(
+                        "LBank catalog fetch succeeded on attempt %d/%d",
+                        attempt,
+                        self.catalog_fetch_max_attempts,
+                    )
+
+                return result
+
+            last_result = result
+
+            if attempt < self.catalog_fetch_max_attempts:
+                delay_index = min(
+                    attempt - 1,
+                    len(
+                        self.catalog_fetch_retry_delays_seconds
+                    )
+                    - 1,
+                )
+
+                delay = (
+                    self.catalog_fetch_retry_delays_seconds[
+                        delay_index
+                    ]
+                    if self.catalog_fetch_retry_delays_seconds
+                    else 0.0
+                )
+
+                logger.warning(
+                    "LBank catalog fetch attempt %d/%d returned empty; retrying in %.1fs",
+                    attempt,
+                    self.catalog_fetch_max_attempts,
+                    delay,
+                )
+
+                await asyncio.sleep(delay)
+
+        logger.error(
+            "LBank catalog fetch failed after %d attempts; falling back to DB-cached catalog",
+            self.catalog_fetch_max_attempts,
+        )
+
+        return last_result
+
+    async def _load_cached_catalog_from_db(
+        self,
+    ) -> None:
+        """
+        Load the DB-cached active catalogue into memory.
+
+        Read-only: the database is the source of truth here, so no rows
+        are written, no missing-symbol counters move, and no removal
+        callbacks fire. The snapshot timestamp is the newest last_seen_at
+        among the cached rows, so catalog_age_seconds reports the true
+        staleness of the cached data instead of null. A snapshot older
+        than the health freshness window still reads as degraded, which
+        is honest: a very stale catalogue must not masquerade as fresh.
+        When no row carries a usable last_seen_at (the schema permits
+        NULL), freshness stays unknown: last_successful_refresh_at is
+        left None so the health contract reports catalog_age_seconds
+        null (degraded) instead of fabricating freshness from the
+        current time.
+        """
+        if not self.db:
+            logger.warning(
+                "No DB adapter available for catalog fallback",
+            )
+            return
+
+        try:
+            cached = self.db.get_all_active_candidates()
+        except Exception as exc:
+            logger.error(
+                "DB-cached catalog load failed: %s",
+                exc,
+            )
+            return
+
+        if not cached:
+            logger.warning(
+                "No DB-cached catalog available for fallback",
+            )
+            return
+
+        snapshot_at: float | None = None
+        next_active: Dict[str, Dict[str, Any]] = {}
+
+        for symbol, row in cached.items():
+            last_seen = row.get("last_seen_at")
+
+            if (
+                isinstance(
+                    last_seen,
+                    (int, float),
+                )
+                and not isinstance(
+                    last_seen,
+                    bool,
+                )
+            ):
+                snapshot_at = (
+                    float(last_seen)
+                    if snapshot_at is None
+                    else max(
+                        snapshot_at,
+                        float(last_seen),
+                    )
+                )
+
+            next_active[symbol] = {
+                "symbol": symbol,
+                "last_price": float(
+                    row.get("last_price")
+                    or 0.0
+                ),
+                "quote_volume": float(
+                    row.get("quote_volume")
+                    or 0.0
+                ),
+                "is_meme": bool(
+                    row.get("is_meme")
+                ),
+                "scan_eligible": True,
+                "lifecycle_id": int(
+                    row.get("lifecycle_id")
+                    or 1
+                ),
+                "status": str(
+                    row.get("status")
+                    or "WATCH"
+                ),
+            }
+
+        if not next_active:
+            logger.warning(
+                "No DB-cached catalog available for fallback",
+            )
+            return
+
+        async with self._candidates_lock:
+            self.active_candidates = next_active
+
+        if snapshot_at is None:
+            # No row carried a usable last_seen_at (the schema permits
+            # NULL): freshness is unknown, so do not fabricate it by
+            # substituting the current time — that would make an
+            # untimestamped cache read as fresh for the whole health
+            # window. Keep last_successful_refresh_at None so the
+            # health contract reports catalog_age_seconds null
+            # (degraded) while the backend still evaluates on the
+            # cached candidates.
+            self.last_successful_refresh_at = None
+            logger.warning(
+                "Using DB-cached catalog: %d symbols, snapshot "
+                "timestamp unknown; freshness unknown, health stays "
+                "degraded",
+                len(next_active),
+            )
+        else:
+            self.last_successful_refresh_at = snapshot_at
+            logger.warning(
+                "Using DB-cached catalog: %d symbols, snapshot age %.0fs "
+                "(last seen %s); backend keeps evaluating on stale data",
+                len(next_active),
+                time.time() - snapshot_at,
+                time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ",
+                    time.gmtime(snapshot_at),
+                ),
+            )
+
+        self.catalog_from_cache = True
+
     async def update_catalog(
         self,
     ):
@@ -566,10 +780,23 @@ class LBankCatalogScanner:
         """
         new_symbols_raw = (
             await self
-            .fetch_lbank_futures_symbols()
+            ._fetch_catalog_with_retries()
         )
 
         if not new_symbols_raw:
+            if not self.active_candidates:
+                # Memory is empty (startup / first load): seed from the
+                # DB-cached catalog so the backend is not degraded.
+                await self._load_cached_catalog_from_db()
+            else:
+                # A periodic refresh failed while live candidates exist:
+                # keep the live entries (timestamps, metrics, enrichment)
+                # instead of replacing them with DB-only projections that
+                # would publish as unavailable.
+                logger.warning(
+                    "Catalog refresh failed; keeping %d live candidates",
+                    len(self.active_candidates),
+                )
             return
 
         new_symbols_map = {
@@ -709,6 +936,8 @@ class LBankCatalogScanner:
         self.last_successful_refresh_at = (
             time.time()
         )
+
+        self.catalog_from_cache = False
 
     async def _enrich_dex_context(
         self,
