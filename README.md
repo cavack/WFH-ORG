@@ -10,7 +10,7 @@
 ![Product mode: SIGNAL ONLY](https://img.shields.io/badge/product_mode-SIGNAL__ONLY-16a34a)
 ![License: All rights reserved](https://img.shields.io/badge/license-all_rights_reserved-6b7280)
 
-[Live Decision Terminal](https://waterfall.booksreadlive.online/dashboard) ·
+[Live Decision Terminal](http://103.75.197.116/dashboard) ·
 [Architecture](docs/ARCHITECTURE.md) ·
 [Decision contract](docs/DECISION_ENGINE.md) ·
 [Developer onboarding](docs/DEVELOPER_ONBOARDING.md) ·
@@ -185,7 +185,7 @@ The frontend is the public edge. The backend and stateful services remain on int
 
 ### Decision Terminal
 
-The [live dashboard](https://waterfall.booksreadlive.online/dashboard) is ordered by decision safety rather than raw rank:
+The [live dashboard](http://103.75.197.116/dashboard) is ordered by decision safety rather than raw rank:
 
 - canonical counts for `ENTRY_READY`, `FORMING`, `ACTIVE`, and blocked/other states;
 - at most three `ENTRY_READY` cards;

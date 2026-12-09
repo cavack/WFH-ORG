@@ -1015,7 +1015,7 @@ def test_self_hosted_deploy_uses_runner_temp_artifact_and_root_wrapper() -> None
 def test_public_edge_gate_targets_the_dashboard_base_path() -> None:
     text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     assert (
-        'local public_url="${WFH_PUBLIC_EDGE_URL:-http://waterfall.booksreadlive.online/dashboard/}"'
+        'local public_url="${WFH_PUBLIC_EDGE_URL:-http://103.75.197.116/dashboard/}"'
         in text
     )
 

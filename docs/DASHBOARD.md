@@ -2,7 +2,7 @@
 
 The public dashboard is the WaterfallHunter **Decision Terminal**, not a research ranking page and not an order-entry surface.
 
-Public edge: <https://waterfall.booksreadlive.online/dashboard>
+Public edge: <http://103.75.197.116/dashboard>
 
 For the current time-bound Production snapshot, read [Current Status](CURRENT_STATUS.md).
 

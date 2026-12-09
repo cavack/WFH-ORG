@@ -115,7 +115,7 @@ def test_deploy_installs_validates_and_restores_canonical_nginx_edge() -> None:
     edge = text.split("verify_public_edge() {", maxsplit=1)[1].split(
         "}\n", maxsplit=1
     )[0]
-    assert "waterfall.booksreadlive.online" in edge
+    assert "http://103.75.197.116/dashboard/" in edge
     assert "curl" in edge
 
     main_sequence = _main_deploy_sequence(text)

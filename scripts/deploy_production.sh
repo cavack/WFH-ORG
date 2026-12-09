@@ -380,7 +380,7 @@ install_nginx_site() {
 }
 
 verify_public_edge() {
-  local public_url="${WFH_PUBLIC_EDGE_URL:-http://waterfall.booksreadlive.online/dashboard/}"
+  local public_url="${WFH_PUBLIC_EDGE_URL:-http://103.75.197.116/dashboard/}"
   curl --fail --silent --show-error --location --max-time 15 \
     --output /dev/null "$public_url"
 }

@@ -168,7 +168,7 @@ def test_ci_recording_step_derives_digests_from_saved_bundle_not_image_id() -> N
 def test_ci_verifies_image_healthcheck_prerequisites() -> None:
     """Guard the frontend healthcheck: wget must exist in the built image."""
     frontend_dockerfile = (ROOT / "frontend" / "Dockerfile").read_text(encoding="utf-8")
-    assert "apt-get install -y --no-install-recommends wget" in frontend_dockerfile
+    assert "apk add --no-cache wget" in frontend_dockerfile
     container_job = CI_WORKFLOW.read_text(encoding="utf-8").split(
         "\n  container-validation:\n", maxsplit=1
     )[1].split("\n  repository-hygiene:\n", maxsplit=1)[0]
