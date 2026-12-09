@@ -106,3 +106,26 @@ def test_lbank_execution_shadow_configuration_can_be_overridden():
         configured.lbank_execution_shadow_failure_recheck_seconds
         == 300.0
     )
+
+
+def test_ai_provider_defaults_to_auto_with_local_ollama_fallback():
+    configured = Settings(
+        _env_file=None,
+    )
+
+    assert configured.ai_provider == "auto"
+    assert configured.ollama_base_url == "http://ollama:11434"
+    assert configured.ollama_model == "qwen2.5:0.5b"
+
+
+def test_ai_provider_configuration_can_be_overridden():
+    configured = Settings(
+        _env_file=None,
+        ai_provider="ollama",
+        ollama_base_url="http://127.0.0.1:11434",
+        ollama_model="qwen2.5:1.5b",
+    )
+
+    assert configured.ai_provider == "ollama"
+    assert configured.ollama_base_url == "http://127.0.0.1:11434"
+    assert configured.ollama_model == "qwen2.5:1.5b"

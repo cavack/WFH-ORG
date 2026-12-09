@@ -119,7 +119,16 @@ def test_documented_entry_policy_matches_canonical_constants() -> None:
     assert "late_origin" in model_doc
 
 
-def test_active_production_tree_has_no_ollama_runtime_dependency() -> None:
+def test_ollama_is_only_an_observational_advisory_dependency() -> None:
+    """Ollama may only appear as the local advisory provider.
+
+    The local Ollama model is an authorized runtime dependency (2026-12-09,
+    user instruction: free local AI on the host). It is permitted only as an
+    observational advisory provider in the config, the AI veto module, and
+    the compose service definition; it must not appear anywhere else in the
+    production tree (in particular never in the decision/signal path and
+    never as a live-trading enabler).
+    """
     tracked = _tracked_files()
     active = [
         path for path in tracked
@@ -129,8 +138,15 @@ def test_active_production_tree_has_no_ollama_runtime_dependency() -> None:
         or path.startswith("watchdog/")
         or path.startswith("deploy/")
     ]
+    allowed = {
+        "docker-compose.yml",
+        "backend/src/waterfallhunter/config.py",
+        "backend/src/waterfallhunter/core/ai_veto.py",
+    }
     offenders: list[str] = []
     for rel in active:
+        if rel in allowed:
+            continue
         path = ROOT / rel
         try:
             text = path.read_text(encoding="utf-8").lower()

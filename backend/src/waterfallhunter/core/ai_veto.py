@@ -16,23 +16,47 @@ CANONICAL_ADVISORY_DELIVERY_GRACE_SECONDS = CANONICAL_ADVISORY_TIMEOUT_SECONDS +
 
 
 class AIVetoEngine:
-    """Deterministic veto plus optional Gemini advisory.
+    """Deterministic veto plus optional AI advisory (Gemini or local Ollama).
 
     Deterministic market-data checks may participate in the critical decision
-    path. Gemini output is observational only and must not be required before
-    signal persistence. There is no local-model fallback.
+    path. AI output is observational only and must not be required before
+    signal persistence. The local Ollama model is a fallback advisory
+    provider, not a decision input: it can fill the advisory slot when no
+    Gemini key is configured, and it never changes a decision.
     """
 
     def __init__(self, *args, **kwargs):
         self.api_key = settings.gemini_api_key
         self.model = settings.gemini_model
+        self.ai_provider = settings.ai_provider
+        self.ollama_base_url = settings.ollama_base_url
+        self.ollama_model = settings.ollama_model
         self.max_bid_ask_ratio = 3.0
 
-        if not self.api_key:
+        if self.ai_provider == "gemini" and not self.api_key:
             logger.warning(
                 "GEMINI_API_KEY is missing. AI advisory will be bypassed; "
                 "deterministic logic will continue."
             )
+
+    def _resolve_provider(self) -> str:
+        """Return the advisory provider for the current configuration.
+
+        "gemini" forces Gemini, "ollama" forces the local Ollama model, and
+        "auto" (default) prefers Gemini when a key is set and otherwise uses
+        Ollama. An unrecognized value is treated as "auto".
+        """
+        provider = str(self.ai_provider or "auto").strip().lower()
+        if provider == "gemini":
+            return "gemini"
+        if provider == "ollama":
+            return "ollama"
+        if provider != "auto":
+            logger.warning(
+                "Unknown AI_PROVIDER %r; treating it as 'auto'.",
+                self.ai_provider,
+            )
+        return "gemini" if self.api_key else "ollama"
 
     @staticmethod
     def _unavailable_advisory(reason: str) -> Dict[str, Any]:
@@ -45,7 +69,8 @@ class AIVetoEngine:
 
     @classmethod
     def _validated_advisory_opinion(cls, opinion: Dict[str, Any]) -> Dict[str, Any]:
-        if str(opinion.get("provider") or "none") != "gemini":
+        provider = str(opinion.get("provider") or "none")
+        if provider not in {"gemini", "ollama"}:
             return opinion
         advice = opinion.get("advice")
         confidence = opinion.get("confidence")
@@ -57,15 +82,15 @@ class AIVetoEngine:
             and 0.0 <= float(confidence) <= 100.0
         )
         if advice not in {"SHORT", "NEUTRAL", "AVOID"} or not valid_confidence:
-            return cls._unavailable_advisory("Invalid Gemini advisory payload.")
+            return cls._unavailable_advisory(f"Invalid {provider} advisory payload.")
         if not isinstance(reasoning, str) or not reasoning.strip():
-            return cls._unavailable_advisory("Invalid Gemini advisory payload.")
+            return cls._unavailable_advisory(f"Invalid {provider} advisory payload.")
         normalized_confidence = float(confidence)
         return {
             "advice": str(advice),
             "confidence": int(normalized_confidence) if normalized_confidence.is_integer() else normalized_confidence,
             "reasoning": reasoning.strip(),
-            "provider": "gemini",
+            "provider": provider,
         }
 
     @staticmethod
@@ -94,6 +119,18 @@ class AIVetoEngine:
         )
 
     async def _request_canonical_advisory(self, prompt: str) -> Dict[str, Any]:
+        """Route the canonical advisory to the resolved provider.
+
+        Gemini is used when a key is configured (or forced); otherwise the
+        local Ollama model is tried. A provider failure returns the
+        unavailable advisory instead of raising, so the decision is never
+        blocked by the advisory.
+        """
+        if self._resolve_provider() == "ollama":
+            return await self._request_ollama_advisory(prompt)
+        return await self._request_gemini_canonical_advisory(prompt)
+
+    async def _request_gemini_canonical_advisory(self, prompt: str) -> Dict[str, Any]:
         if not self.api_key:
             return self._unavailable_advisory("Missing Gemini API key.")
         url = (
@@ -121,6 +158,52 @@ class AIVetoEngine:
             "provider": "gemini",
         }
 
+    async def _request_ollama_advisory(self, prompt: str) -> Dict[str, Any]:
+        """Ask the local Ollama model for the same advisory JSON as Gemini.
+
+        Uses the OpenAI-compatible chat-completions endpoint with a JSON
+        response format. Any failure (connection, timeout, non-200 status, or
+        an unparseable payload) returns the unavailable advisory; the caller
+        validates the shape before it can reach the dashboard.
+        """
+        url = f"{str(self.ollama_base_url).rstrip('/')}/v1/chat/completions"
+        payload = {
+            "model": self.ollama_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                response = await client.post(url, json=payload)
+        except Exception as exc:
+            return self._unavailable_advisory(
+                f"Ollama unavailable ({type(exc).__name__})."
+            )
+        if response.status_code != 200:
+            return self._unavailable_advisory(
+                f"Ollama API HTTP error {response.status_code}."
+            )
+        try:
+            data = response.json()
+            text = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError, ValueError):
+            return self._unavailable_advisory("Invalid Ollama advisory payload.")
+        text = re.sub(r"^```json", "", str(text)).strip()
+        text = re.sub(r"```$", "", text).strip()
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return self._unavailable_advisory("Invalid Ollama advisory payload.")
+        if not isinstance(parsed, dict):
+            return self._unavailable_advisory("Invalid Ollama advisory payload.")
+        return {
+            "advice": str(parsed.get("advice", "UNKNOWN")),
+            "confidence": parsed.get("confidence", 0),
+            "reasoning": str(parsed.get("reasoning", "No reasoning provided.")),
+            "provider": "ollama",
+        }
+
     async def advisory_for_decision(
         self, symbol: str, metrics: Dict[str, Any], decision: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -133,17 +216,58 @@ class AIVetoEngine:
             opinion = self._validated_advisory_opinion(opinion)
         except Exception as exc:
             logger.warning("Canonical AI advisory unavailable for %s: %s", symbol, type(exc).__name__)
-            opinion = self._unavailable_advisory(f"Gemini unavailable ({type(exc).__name__}).")
+            provider_label = (
+                "Gemini" if self._resolve_provider() == "gemini" else "Ollama"
+            )
+            opinion = self._unavailable_advisory(
+                f"{provider_label} unavailable ({type(exc).__name__})."
+            )
+        provider = opinion.get("provider", "none")
         return {
             "observational_only": True,
             "decision_mutated": False,
             "ai_advice": opinion.get("advice", "UNAVAILABLE"),
             "ai_confidence": opinion.get("confidence", 0),
             "ai_reasoning": opinion.get("reasoning", "No advisory available"),
-            "ai_provider": opinion.get("provider", "none"),
-            "ai_model": self.model if opinion.get("provider") == "gemini" else "none",
-            "ai_status": "AVAILABLE" if opinion.get("provider") == "gemini" else "UNAVAILABLE",
+            "ai_provider": provider,
+            "ai_model": (
+                self.model
+                if provider == "gemini"
+                else self.ollama_model
+                if provider == "ollama"
+                else "none"
+            ),
+            "ai_status": "AVAILABLE" if provider in {"gemini", "ollama"} else "UNAVAILABLE",
         }
+
+    @staticmethod
+    def _orderbook_prompt(symbol: str, orderbook: Dict, ticker: Dict) -> str:
+        """Shared orderbook/ticker prompt for the observational advisory."""
+        bids = orderbook.get("bids", [])[:10]
+        asks = orderbook.get("asks", [])[:10]
+        bid_vol = sum(row[1] for row in bids) if bids else 0
+        ask_vol = sum(row[1] for row in asks) if asks else 0
+        last_price = ticker.get("last", 0)
+        return f"""
+            You are an elite quantitative crypto trading AI. Analyze {symbol} for a SHORT position.
+            Real-time Market Data:
+            - Last Price: {last_price}
+            - Top 10 Bids Volume: {bid_vol}
+            - Top 10 Asks Volume: {ask_vol}
+
+            Respond strictly in JSON format without any markdown wrappers.
+            You MUST return exactly this structure:
+            {{"advice": "SHORT" or "NEUTRAL" or "AVOID", "confidence": <number 0-100>, "reasoning": "<short precise explanation>"}}
+            """
+
+    async def _get_ollama_opinion(
+        self,
+        symbol: str,
+        orderbook: Dict,
+        ticker: Dict,
+    ) -> Dict[str, Any]:
+        prompt = self._orderbook_prompt(symbol, orderbook, ticker)
+        return await self._request_ollama_advisory(prompt)
 
     async def _get_gemini_opinion(
         self,
@@ -155,23 +279,7 @@ class AIVetoEngine:
             return self._unavailable_advisory("Missing Gemini API key.")
 
         try:
-            bids = orderbook.get("bids", [])[:10]
-            asks = orderbook.get("asks", [])[:10]
-            bid_vol = sum(row[1] for row in bids) if bids else 0
-            ask_vol = sum(row[1] for row in asks) if asks else 0
-            last_price = ticker.get("last", 0)
-
-            prompt = f"""
-            You are an elite quantitative crypto trading AI. Analyze {symbol} for a SHORT position.
-            Real-time Market Data:
-            - Last Price: {last_price}
-            - Top 10 Bids Volume: {bid_vol}
-            - Top 10 Asks Volume: {ask_vol}
-
-            Respond strictly in JSON format without any markdown wrappers.
-            You MUST return exactly this structure:
-            {{"advice": "SHORT" or "NEUTRAL" or "AVOID", "confidence": <number 0-100>, "reasoning": "<short precise explanation>"}}
-            """
+            prompt = self._orderbook_prompt(symbol, orderbook, ticker)
 
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -273,15 +381,22 @@ class AIVetoEngine:
         if deterministic_veto:
             logger.warning("HARD VETO APPLIED for %s: %s", symbol, veto_reason)
 
-        if self.api_key:
+        provider = self._resolve_provider()
+        if provider == "gemini":
             ai_advice = "PENDING"
             ai_reasoning = (
                 "Gemini advisory runs asynchronously after immutable trigger "
                 "persistence and is not decision-critical."
             )
+        elif provider == "ollama":
+            ai_advice = "PENDING"
+            ai_reasoning = (
+                "Ollama advisory runs asynchronously after immutable trigger "
+                "persistence and is not decision-critical."
+            )
         else:
             ai_advice = "UNAVAILABLE"
-            ai_reasoning = "Missing Gemini API key."
+            ai_reasoning = "No AI advisory provider is configured."
 
         return deterministic_veto, {
             "deterministic_veto": deterministic_veto,
@@ -300,11 +415,16 @@ class AIVetoEngine:
         orderbook: Dict,
         ticker: Dict,
     ) -> Dict[str, Any]:
-        """Fetch optional Gemini output without granting it veto authority."""
+        """Fetch optional AI output without granting it veto authority."""
 
-        opinion = self._validated_advisory_opinion(
-            await self._get_gemini_opinion(symbol, orderbook, ticker)
-        )
+        if self._resolve_provider() == "ollama":
+            opinion = self._validated_advisory_opinion(
+                await self._get_ollama_opinion(symbol, orderbook, ticker)
+            )
+        else:
+            opinion = self._validated_advisory_opinion(
+                await self._get_gemini_opinion(symbol, orderbook, ticker)
+            )
         advisory = {
             "ai_advice": opinion.get("advice", "UNKNOWN"),
             "ai_confidence": opinion.get("confidence", 0),
@@ -314,7 +434,8 @@ class AIVetoEngine:
             "ai_decision_critical": False,
         }
         logger.info(
-            "Gemini Advisory [%s]: %s (Conf: %s%%) | Reason: %s",
+            "%s Advisory [%s]: %s (Conf: %s%%) | Reason: %s",
+            str(opinion.get("provider", "none")).capitalize(),
             symbol,
             advisory["ai_advice"],
             advisory["ai_confidence"],
