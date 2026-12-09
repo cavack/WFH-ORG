@@ -295,6 +295,11 @@ docker compose run --rm \
       --source-revision "$SOURCE_REVISION"
   '
 
+# The ollama_data volume is declared external in docker-compose.yml, so
+# create it first: on a clean host `docker compose up` fails without it.
+# `docker volume create` is idempotent and keeps the pulled model.
+docker volume create ollama_data
+
 # Build the remaining images and start the local SIGNAL_ONLY stack.
 docker compose up --build -d
 docker compose ps

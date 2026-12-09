@@ -438,6 +438,13 @@ verify_public_edge() {
     || fail "public WaterfallHunter edge returned unexpected HTTP status: $http_status"
 }
 
+ensure_external_volumes() {
+  # ollama_data is declared external in docker-compose.yml: Compose never
+  # creates it, so a host without the volume fails at `docker compose up`.
+  # `docker volume create` is idempotent and keeps the pulled model.
+  docker volume create ollama_data >/dev/null || return 1
+}
+
 remove_release_containers_before_compose_handoff() {
   local alertmanager_volume container service
   for container in \
@@ -804,6 +811,7 @@ rollback_previous_revision() {
   fi
 
   remove_release_containers_before_compose_handoff || return 1
+  ensure_external_volumes || return 1
   docker compose up -d --remove-orphans </dev/null || return 1
   wait_for_backend_endpoint /livez 20 3 || return 1
   wait_for_backend_endpoint /readyz 30 4 || return 1
@@ -959,6 +967,7 @@ docker compose run --rm --no-deps --interactive=false -T waterfall-backend \
 
 RUNTIME_REPLACED=1
 remove_release_containers_before_compose_handoff
+ensure_external_volumes || fail "external Ollama volume could not be created"
 docker compose up -d --remove-orphans --no-build </dev/null
 
 wait_for_backend_endpoint /livez 20 3 || fail "backend /livez did not become healthy"
