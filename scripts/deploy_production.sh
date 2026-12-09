@@ -415,6 +415,21 @@ install_nginx_site() {
   HOST_INTEGRATION_MUTATED=1
   install_nginx_tls_and_auth
   install -m 0644 "$source" "$available"
+  # The Prometheus proxy must point at the static IP Compose assigns the
+  # service (WFH_PROMETHEUS_IP, default 172.20.0.10). Resolve it from the
+  # rendered Compose config so an IP override cannot leave nginx proxying
+  # at the stale default while Prometheus moved.
+  local prometheus_ip
+  prometheus_ip="$(docker compose config --format json | python3 -c '
+import json, re, sys
+config = json.load(sys.stdin)
+ip = config.get("services", {}).get("prometheus", {}).get("networks", {}).get("application", {}).get("ipv4_address", "")
+if not re.fullmatch(r"(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?:\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}", ip):
+    raise SystemExit("resolved Prometheus static IP is missing or unsafe")
+print(ip)
+')" || fail "Prometheus static IP could not be resolved from Compose config"
+  sed -i "s|proxy_pass http://172.20.0.10:9090;|proxy_pass http://${prometheus_ip}:9090;|" "$available" \
+    || fail "Prometheus proxy_pass could not be aligned with the Compose static IP"
   ln -sfn "$available" "$enabled"
   nginx -t >/dev/null
   systemctl reload nginx

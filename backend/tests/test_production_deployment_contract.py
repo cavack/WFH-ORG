@@ -1297,9 +1297,23 @@ def test_prometheus_static_ip_and_ollama_service() -> None:
     assert quick_start.index(
         "docker volume create ollama_data"
     ) < quick_start.index("docker compose up --build -d")
+    assert quick_start.index(
+        "docker compose up --build -d"
+    ) < quick_start.index("docker compose exec ollama ollama pull qwen2.5:0.5b")
     deploy = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     assert "ensure_external_volumes() {" in deploy
     assert "docker volume create ollama_data" in deploy
     main_sequence = _main_deploy_sequence(deploy)
     target_up = main_sequence.index("docker compose up -d")
     assert main_sequence.rfind("ensure_external_volumes", 0, target_up) >= 0
+
+    # (e) The installed nginx site proxies to the Prometheus static IP from
+    # the rendered Compose config, so a WFH_PROMETHEUS_IP override cannot
+    # leave the public endpoint pointing at the stale default.
+    installer = deploy.split("install_nginx_site() {", maxsplit=1)[1].split(
+        "\n}\n", maxsplit=1
+    )[0]
+    assert "docker compose config --format json" in installer
+    assert "ipv4_address" in installer
+    assert "proxy_pass http://" in installer
+    assert installer.index("install -m 0644") < installer.index("nginx -t")
