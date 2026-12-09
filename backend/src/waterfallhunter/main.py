@@ -93,9 +93,24 @@ from waterfallhunter.core.signal_metadata_store import (
     require_signal_metadata_completeness,
 )
 from waterfallhunter.core.lbank_signal_outcome import (
+    DEFAULT_HORIZON_SECONDS,
+    DEFAULT_MAX_HOLD_SECONDS,
     LBankSignalOutcomeEvaluator,
     LBankSignalOutcomeStore,
     LBankSignalSettlementWorker,
+)
+from waterfallhunter.core.loss_caps import (
+    DEFAULT_COIN_DAY_LOSS_CAP_PCT,
+    DEFAULT_DAY_LOSS_CAP_PCT,
+    REFERENCE_EQUITY_USDT,
+    caps_suppression_for as loss_caps_suppression_for,
+    sized_ledger_from_settled,
+)
+from waterfallhunter.core.symbol_cooldown import (
+    suppression_for as symbol_cooldown_suppression_for,
+)
+from waterfallhunter.core.symbol_cooldown import (
+    utc_day_start as symbol_cooldown_day_start,
 )
 from waterfallhunter.routes_execution_suitability import (
     build_execution_suitability_router,
@@ -1254,7 +1269,8 @@ def _build_signal_settlement_worker(
     return LBankSignalSettlementWorker(
         signal_outcome_store,
         _fetch_signal_outcome_candles,
-        horizon_seconds=86400,
+        horizon_seconds=DEFAULT_HORIZON_SECONDS,
+        max_hold_seconds=DEFAULT_MAX_HOLD_SECONDS,
         close_delay_seconds=120,
         batch_size=3,
     )
@@ -1362,9 +1378,9 @@ def _entry_outcome_research_provenance(
 def _decision_outcome_classification(status: str) -> str:
     if status == "STOP_FIRST":
         return "STOP"
-    if status == "NO_LEVEL_HIT_24H":
+    if status in {"NO_LEVEL_HIT_24H", "TIME_STOP"}:
         return "TIMEOUT"
-    if status in {"TP1_ONLY_24H", "TP1_THEN_STOP", "TP2_FIRST", "TP2_AFTER_TP1"}:
+    if status in {"TP1_ONLY_24H", "TP1_ONLY_TIME_STOP", "TP1_THEN_STOP", "TP2_FIRST", "TP2_AFTER_TP1"}:
         return "WIN"
     return "UNAVAILABLE"
 
@@ -1390,6 +1406,84 @@ def _decision_outcome_gross_r(
     except (KeyError, IndexError, TypeError, ValueError):
         return None
     return None
+
+
+def _symbol_cooldown_suppression(symbol: str, now: int) -> dict | None:
+    """Active per-symbol cool-down suppression for `symbol`, or None.
+
+    Reads recent outcomes from the outcome store (bounded to the current
+    UTC day) and applies the shared cool-down policy from
+    core/symbol_cooldown.py. A store read failure logs and proceeds
+    unsuppressed: suppression is observational safety, and a store hiccup
+    must not crash the evaluation cycle.
+    """
+    try:
+        outcomes = signal_outcome_store.recent_outcomes(
+            since=symbol_cooldown_day_start(now),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Symbol cool-down lookup failed for %s: %s",
+            symbol,
+            type(exc).__name__,
+        )
+        return None
+    try:
+        return symbol_cooldown_suppression_for(symbol, now, outcomes)
+    except Exception as exc:
+        logger.warning(
+            "Symbol cool-down evaluation failed for %s: %s",
+            symbol,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _loss_caps_suppression(symbol: str, now: int) -> dict | None:
+    """Active per-day / per-coin-per-day loss-cap suppression, or None.
+
+    Reads all settled outcomes (with details) from the outcome store,
+    reconstructs the sized equity ledger from $150 at 25% sizing
+    (core/loss_caps.py::sized_ledger_from_settled), and applies the
+    shared loss-cap policy. Same fail-open posture as the cool-down
+    hook: a store read failure logs and proceeds unsuppressed, because
+    suppression is observational safety and a store hiccup must not
+    crash the evaluation cycle.
+    """
+    try:
+        settled = signal_outcome_store.settled_outcomes_with_details()
+    except Exception as exc:
+        logger.warning(
+            "Loss-cap outcome lookup failed for %s: %s",
+            symbol,
+            type(exc).__name__,
+        )
+        return None
+    try:
+        ledger = sized_ledger_from_settled(settled)
+        # The cap is a percentage of CURRENT equity at check time
+        # (core/loss_caps.py), so the equity reference compounds with
+        # the sized ledger instead of staying at the $150 start forever
+        # (audit 2026-12-09: the hook used to omit equity_usdt and the
+        # live caps were fixed $7.50/day and $3.00/coin/day).
+        current_equity = REFERENCE_EQUITY_USDT + sum(
+            float(entry["net_pnl"]) for entry in ledger
+        )
+        return loss_caps_suppression_for(
+            symbol,
+            now,
+            ledger,
+            day_loss_cap_pct=DEFAULT_DAY_LOSS_CAP_PCT,
+            coin_day_loss_cap_pct=DEFAULT_COIN_DAY_LOSS_CAP_PCT,
+            equity_usdt=current_equity,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Loss-cap evaluation failed for %s: %s",
+            symbol,
+            type(exc).__name__,
+        )
+        return None
 
 
 def _entry_outcome_capture_parts(
@@ -1504,7 +1598,9 @@ async def _resolve_entry_outcome(capture: dict) -> dict | None:
     observation_start_ms = (
         trigger_ms if trigger_ms % 60_000 == 0 else fetch_start_ms + 60_000
     )
-    horizon_seconds = int(outcome_contract.get("horizon_seconds") or 86_400)
+    horizon_seconds = int(
+        outcome_contract.get("horizon_seconds") or DEFAULT_HORIZON_SECONDS
+    )
     candles = await _fetch_signal_outcome_candles(
         signal,
         fetch_start_ms,
@@ -1513,13 +1609,26 @@ async def _resolve_entry_outcome(capture: dict) -> dict | None:
     if not candles:
         return _entry_outcome_no_candles_result(capture, contract)
     outcome = LBankSignalOutcomeEvaluator.evaluate(
-        signal, candles, horizon_seconds=horizon_seconds
+        signal,
+        candles,
+        horizon_seconds=horizon_seconds,
+        max_hold_seconds=DEFAULT_MAX_HOLD_SECONDS,
     )
     status = str(outcome.get("status") or "")
     if status == "DATA_INCOMPLETE":
         return None
     classification = _decision_outcome_classification(status)
-    gross_r = _decision_outcome_gross_r(classification, status, plan, candles)
+    # Gross R for a time stop is measured at the time-stop bar, not at the
+    # end of the fetched horizon window.
+    observation_end_ms = int(outcome.get("observation_ended_at") or 0) * 1000
+    window_candles = (
+        [candle for candle in candles if int(candle[0]) < observation_end_ms]
+        if observation_end_ms
+        else candles
+    )
+    gross_r = _decision_outcome_gross_r(
+        classification, status, plan, window_candles or candles
+    )
     costs = capture.get("costs") if isinstance(capture.get("costs"), dict) else {}
     cost_complete = _entry_outcome_costs_complete(costs)
     provenance_complete = _entry_outcome_provenance_complete(
@@ -3351,6 +3460,13 @@ async def evaluate_candidate(
 
     reference_age = causal_age_seconds(decision_now_precise, reference_observed_at)
     previous_entry_decision = entry_decision_store.latest_for_symbol(symbol)
+    symbol_suppression = _symbol_cooldown_suppression(symbol, decision_now)
+    loss_caps_suppression = _loss_caps_suppression(symbol, decision_now)
+    suppression_block_reasons: list[str] = []
+    if symbol_suppression is not None:
+        suppression_block_reasons.append("SYMBOL_COOLDOWN_ACTIVE")
+    if loss_caps_suppression is not None:
+        suppression_block_reasons.append("LOSS_CAP_ACTIVE")
     entry_decision = build_entry_decision(
         result_metrics,
         decision_state,
@@ -3359,7 +3475,13 @@ async def evaluate_candidate(
         reference_age_seconds=reference_age,
         lifecycle_id=int(data.get("lifecycle_id") or 1),
         previous_decision=previous_entry_decision,
+        suppressed=bool(suppression_block_reasons),
+        suppression_block_reasons=suppression_block_reasons or None,
     )
+    if symbol_suppression is not None:
+        entry_decision["cooldown_suppression"] = symbol_suppression
+    if loss_caps_suppression is not None:
+        entry_decision["loss_caps_suppression"] = loss_caps_suppression
     leverage_advisory = _apply_signal_leverage_advisory(
         result_metrics,
         execution_suitability,

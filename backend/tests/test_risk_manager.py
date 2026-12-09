@@ -48,27 +48,55 @@ def test_adaptive_leverage_uses_signal_risk_not_symbol_name():
         _metrics(),
         {"status": "SUITABLE"},
     )
-    assert clean == 18
+    assert clean == 5
 
     medium = recommend_signal_leverage(
-        _metrics(score=90.0, stop=104.0, atr_pct=1.8, spread=0.12, slippage=0.12),
+        _metrics(score=90.0, stop=103.0, atr_pct=1.8, spread=0.12, slippage=0.12),
         {"status": "MARGINAL"},
     )
-    assert 4 <= medium < clean
+    assert 3 <= medium < clean
 
 
 def test_adaptive_leverage_changes_when_risk_changes_for_same_symbol_evidence_shape():
     low_risk = recommend_signal_leverage(_metrics(score=98.0, stop=102.0, atr_pct=0.7), {"status": "SUITABLE"})
-    higher_risk = recommend_signal_leverage(_metrics(score=98.0, stop=106.0, atr_pct=2.5, spread=0.18, slippage=0.2), {"status": "MARGINAL"})
-    assert 4 <= higher_risk < low_risk <= 18
+    higher_risk = recommend_signal_leverage(_metrics(score=98.0, stop=103.0, atr_pct=2.5, spread=0.18, slippage=0.2), {"status": "MARGINAL"})
+    assert 3 <= higher_risk < low_risk <= 5
 
 
-def test_adaptive_leverage_rejects_when_independent_risk_bound_requires_below_4x():
-    with pytest.raises(ValueError, match="below 4x"):
+def test_adaptive_leverage_rejects_when_independent_risk_bound_requires_below_3x():
+    with pytest.raises(ValueError, match="below 3x"):
         recommend_signal_leverage(
             _metrics(score=86.0, stop=112.0, atr_pct=6.0, spread=0.28, slippage=0.29),
             {"status": "POOR"},
         )
+
+
+def test_leverage_policy_caps_at_five_and_floors_at_three():
+    # Post-mortem policy: perfect evidence still caps at 5x, and the
+    # conservative tier is 3x (score 85 is the minimum score that can carry
+    # any leverage at all).
+    assert recommend_signal_leverage(_metrics(), {"status": "SUITABLE"}) == 5
+    assert recommend_signal_leverage(_metrics(score=85.0), {"status": "SUITABLE"}) == 3
+    assert recommend_signal_leverage(_metrics(score=92.5), {"status": "SUITABLE"}) == 4
+
+
+def test_two_percent_stop_permits_five_x_while_three_percent_stop_is_conservative():
+    # Stop ceiling: leverage x stop distance <= ~10% of isolated margin.
+    assert recommend_signal_leverage(_metrics(stop=102.0), {"status": "SUITABLE"}) == 5
+    assert recommend_signal_leverage(_metrics(stop=103.0), {"status": "SUITABLE"}) == 3
+    with pytest.raises(ValueError, match="below 3x"):
+        recommend_signal_leverage(_metrics(stop=104.0), {"status": "SUITABLE"})
+
+
+def test_liquidation_threshold_helpers_match_postmortem_excursions():
+    assert risk_manager.liquidation_threshold_pct(5) == 20.0
+    assert risk_manager.liquidation_threshold_pct(3) == pytest.approx(33.333333, abs=1e-6)
+    # Worst adverse excursion in the post-mortem month was +16.06%: 5x survives
+    # it, 8x and 50x do not.
+    assert risk_manager.would_liquidate(16.06, 5) is False
+    assert risk_manager.would_liquidate(16.06, 8) is True
+    assert risk_manager.would_liquidate(16.06, 50) is True
+    assert risk_manager.would_liquidate(6.47, 50) is True
 
 def test_adaptive_leverage_requires_strict_finite_signal_inputs():
     with pytest.raises(ValueError):
@@ -106,7 +134,7 @@ def test_absent_exit_slippage_uses_entry_slippage_fallback():
         {"available": True, "status": "SUITABLE", "maximum_leverage": 18},
     )
     assert advisory["status"] == "AVAILABLE"
-    assert advisory["leverage"] == 12
+    assert advisory["leverage"] == 4
 
 
 def test_advisory_carries_complete_normalized_causal_input_packet():
@@ -117,7 +145,7 @@ def test_advisory_carries_complete_normalized_causal_input_packet():
         {"available": True, "status": "MARGINAL", "maximum_leverage": 10, "observed_samples": 55},
     )
     causal = advisory["causal_input"]
-    assert advisory["policy_version"] == "adaptive_signal_leverage_v2"
+    assert advisory["policy_version"] == "adaptive_signal_leverage_v3"
     assert causal["score"] == 92.0
     assert causal["position_setup"] == {"status": "", "entry_price": 100.0, "stop_loss": 102.0}
     assert causal["microstructure"] == {
@@ -137,31 +165,32 @@ def test_adaptive_leverage_uses_exit_side_slippage_ceiling():
         {"status": "SUITABLE"},
     )
 
-    assert leverage == 6
+    assert leverage == 3
 
 
 def test_adaptive_leverage_uses_current_market_maximum():
+    # A market maximum below the 5x policy cap still binds (4x here).
     leverage = recommend_signal_leverage(
-        _metrics(maximum_leverage=7),
+        _metrics(maximum_leverage=4),
         {"status": "SUITABLE"},
     )
 
-    assert leverage == 7
+    assert leverage == 4
 
 
 def test_adaptive_leverage_falls_back_to_suitability_maximum_when_constraint_is_null():
     leverage = recommend_signal_leverage(
         _metrics(maximum_leverage=None),
-        {"status": "SUITABLE", "maximum_leverage": 5},
+        {"status": "SUITABLE", "maximum_leverage": 4},
     )
-    assert leverage == 5
+    assert leverage == 4
 
 
 def test_adaptive_leverage_advisory_available_uses_canonical_policy():
     advisory = build_signal_leverage_advisory(_metrics(), {"status": "SUITABLE"})
     assert advisory["status"] == "AVAILABLE"
-    assert advisory["leverage"] == 18
-    assert advisory["policy_version"] == "adaptive_signal_leverage_v2"
+    assert advisory["leverage"] == 5
+    assert advisory["policy_version"] == "adaptive_signal_leverage_v3"
 
 
 def test_adaptive_leverage_advisory_missing_inputs_is_unavailable_without_fallback():
@@ -171,21 +200,21 @@ def test_adaptive_leverage_advisory_missing_inputs_is_unavailable_without_fallba
     assert "strict finite score" in advisory["reason"]
 
 
-def test_adaptive_leverage_advisory_below_four_is_not_recommended_without_clamp():
+def test_adaptive_leverage_advisory_below_three_is_not_recommended_without_clamp():
     advisory = build_signal_leverage_advisory(
         _metrics(score=86.0, stop=112.0, atr_pct=6.0, spread=0.28, slippage=0.29),
         {"status": "POOR"},
     )
     assert advisory["status"] == "NOT_RECOMMENDED"
     assert advisory["leverage"] is None
-    assert "below 4x" in advisory["reason"]
+    assert "below 3x" in advisory["reason"]
 
 
 def test_btc_legacy_two_x_cannot_influence_symbol_agnostic_live_advisory():
     assert get_leverage("BTC/USDT:USDT") == 2
     advisory = build_signal_leverage_advisory(_metrics(), {"status": "SUITABLE"})
     assert advisory["status"] == "AVAILABLE"
-    assert advisory["leverage"] == 18
+    assert advisory["leverage"] == 5
     assert advisory["symbol_agnostic"] is True
 
 
@@ -281,4 +310,4 @@ def test_entry_ready_valid_inputs_keep_numeric_adaptive_leverage():
         decision_status="ENTRY_READY",
     )
     assert advisory["status"] == "AVAILABLE"
-    assert advisory["leverage"] == 18
+    assert advisory["leverage"] == 5

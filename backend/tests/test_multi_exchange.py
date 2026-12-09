@@ -46,21 +46,77 @@ def test_binance_configuration_loads_only_linear_markets():
     )
 
 
-def test_reliable_secondary_perpetual_venues_follow_the_primary_waterfall():
+def test_price_data_fallback_chain_is_lbank_first():
+    # Decision 2026-12-09 (Has's design): LBank first, then Binance,
+    # Bybit, MEXC, KuCoin, OKX, Gate.io — perp USDT futures only. The
+    # old Binance-first 9-venue chain (with bingx / bitget / htx) is
+    # gone; the replay still reads hardcoded MEXC klines and does not
+    # use this chain.
     assert (
         MultiExchangeGateway().priority_chain
         == [
+            "lbank",
             "binance",
             "bybit",
+            "mexc",
             "kucoin",
             "okx",
-            "mexc",
-            "bingx",
             "gateio",
-            "bitget",
-            "htx",
         ]
     )
+    assert (
+        multi_exchange_module.PRICE_DATA_FALLBACK_CHAIN
+        == MultiExchangeGateway().priority_chain
+    )
+
+
+class _FailingExchange(_Exchange):
+    async def fetch_ticker(self, symbol):
+        raise RuntimeError("venue unavailable")
+
+
+def test_waterfall_falls_through_a_failed_first_venue():
+    # The chain never hard-fails on one venue: an LBank failure (no
+    # public futures klines; geo-blocked Binance here) falls through to
+    # the next venue instead of raising.
+    gateway = MultiExchangeGateway()
+    gateway._markets_loaded = {
+        name: True
+        for name in gateway.priority_chain
+    }
+    exchanges = {
+        "lbank": _FailingExchange(1.00),
+        "binance": _Exchange(1.01),
+    }
+
+    async def get_exchange(name):
+        return exchanges[name]
+
+    gateway._get_exchange = get_exchange
+
+    result = asyncio.run(
+        gateway.execute_waterfall("fetch_ticker", "TEST")
+    )
+
+    assert result["exchange"] == "binance"
+    assert result["data"] == {"last": 1.01}
+
+
+def test_waterfall_returns_empty_when_every_venue_fails():
+    gateway = MultiExchangeGateway()
+    gateway._markets_loaded = {
+        name: True
+        for name in gateway.priority_chain
+    }
+
+    async def get_exchange(name):
+        return _FailingExchange(1.00)
+
+    gateway._get_exchange = get_exchange
+
+    assert asyncio.run(
+        gateway.execute_waterfall("fetch_ticker", "TEST")
+    ) == {}
 
 
 def test_gateio_internal_id_maps_only_at_ccxt_boundary():

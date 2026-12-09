@@ -19,6 +19,42 @@ def is_usdt_linear_perpetual(market: Dict[str, Any] | None) -> bool:
     )
 
 
+# Price-data fallback chain for perp USDT futures (decision 2026-12-09,
+# Has's design): LBank first, then Binance, Bybit, MEXC, KuCoin, OKX,
+# Gate.io — in this order, first success wins, every failure falls
+# through to the next venue, never hard-failing on one venue
+# (execute_waterfall / compatible_market_sources / get_confirmation_exchange
+# all iterate this list and skip failures).
+#
+# - LBank is first because it is the trading venue, but LBank publishes
+#   NO public futures klines (verified 2026-12-09: ccxt fetch_ohlcv fails,
+#   raw kline endpoints return 403), so the LBank step falls through on
+#   any kline request and only serves tickers / order books. The chain
+#   probes per-venue availability instead of assuming it.
+# - Perp USDT futures only, isolated margin only: the
+#   is_usdt_linear_perpetual gate admits active linear USDT-settled
+#   swaps and _map_symbol never lists a bare XXX/USDT spot candidate.
+# - Environment reality (verified from this VM 2026-12-09): Binance
+#   futures returns HTTP 451 (geo-blocked), Bybit HTTP 403; Gate.io
+#   futures returned HTTP 400 in an earlier test but HTTP 200 on
+#   re-check (the earlier 400 was likely a malformed request). A venue
+#   that is unreachable here simply falls through — the chain must
+#   never raise because one venue is down.
+# - The historical replay does NOT use this chain: it reads hardcoded
+#   MEXC USDT-perp M5 klines (the chain's 4th venue, used as the
+#   primary source by availability, not by design). The chain order is
+#   now implemented; the replay source is unchanged.
+PRICE_DATA_FALLBACK_CHAIN = [
+    "lbank",
+    "binance",
+    "bybit",
+    "mexc",
+    "kucoin",
+    "okx",
+    "gateio",
+]
+
+
 class MultiExchangeGateway:
     derivatives_request_timeout_seconds = 10.0
 
@@ -27,18 +63,7 @@ class MultiExchangeGateway:
     }
 
     def __init__(self):
-        # قانون سخت: ترتیب اولویت دقیقاً طبق معماری Production
-        self.priority_chain = [
-            "binance",
-            "bybit",
-            "kucoin",
-            "okx",
-            "mexc",
-            "bingx",
-            "gateio",
-            "bitget",
-            "htx",
-        ]
+        self.priority_chain = list(PRICE_DATA_FALLBACK_CHAIN)
         self._exchanges: Dict[str, ccxt.Exchange] = {}
         self._markets_loaded: Dict[str, bool] = {
             ex: False
@@ -144,10 +169,14 @@ class MultiExchangeGateway:
             )
         )
 
-        # ترکیب‌های احتمالی در صرافی‌های مختلف برای فیوچرز
+        # ترکیب‌های احتمالی در صرافی‌های مختلف برای فیوچرز — فقط پرپچوال
+        # (XXX/USDT:USDT). A bare XXX/USDT spot candidate is deliberately
+        # NOT listed: the price chain is futures-only (Has's rule), and
+        # the is_usdt_linear_perpetual gate below would reject a spot
+        # market anyway. Keeping spot out of the candidate list makes
+        # the invariant structural instead of relying on the gate.
         possible_symbols = [
             f"{base_coin}/USDT:USDT",
-            f"{base_coin}/USDT",
             f"1000{clean_base}/USDT:USDT",
             f"1000000{clean_base}/USDT:USDT",
             f"100{clean_base}/USDT:USDT",

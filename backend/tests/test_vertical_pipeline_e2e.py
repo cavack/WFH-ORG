@@ -395,9 +395,12 @@ def test_vertical_success_preserves_identity_plan_leverage_persistence_api_and_s
     assert latest["entry_readiness"] >= 78.0
     assert latest["trade_plan"] is not None
     assert latest["trade_plan"]["entry_price"] == 97.33
-    assert latest["trade_plan"]["take_profit_1"] == 88.81
-    assert latest["trade_plan"]["take_profit_2"] == 80.37
-    assert latest["trade_plan"]["stop_loss"] == 105.71
+    # Post-mortem stop cap (entry_policy_v2): the stop is capped at
+    # entry + 3% (was 105.71, an 8.61% stop from the recent high) and the
+    # 1R/2R targets follow the capped risk, so TP1/TP2 move with it.
+    assert latest["trade_plan"]["take_profit_1"] == 94.27
+    assert latest["trade_plan"]["take_profit_2"] == 91.29
+    assert latest["trade_plan"]["stop_loss"] == 100.24
 
     live_metrics = scanner.active_candidates[SYMBOL]["metrics"]
     assert live_metrics["score"] == 100.0
@@ -407,7 +410,9 @@ def test_vertical_success_preserves_identity_plan_leverage_persistence_api_and_s
         live_metrics,
         _ExecutionSuitability().for_symbol(SYMBOL),
     )
-    assert 4 <= canonical_leverage <= 18
+    # Post-mortem leverage cap (adaptive_signal_leverage_v3): the advisory
+    # range is 3x-5x (was 4x-18x in v2).
+    assert 3 <= canonical_leverage <= 5
     assert live_metrics["applied_leverage"] == canonical_leverage
     assert live_metrics["leverage_advisory"]["status"] == "AVAILABLE"
     assert live_metrics["leverage_advisory"]["leverage"] == canonical_leverage
@@ -529,9 +534,12 @@ def test_leverage_advisory_status_never_becomes_a_strategy_or_signal_gate(
     assert latest["entry_readiness"] == 95.1
     assert latest["trade_plan"] is not None
     assert latest["trade_plan"]["entry_price"] == 97.33
-    assert latest["trade_plan"]["take_profit_1"] == 88.81
-    assert latest["trade_plan"]["take_profit_2"] == 80.37
-    assert latest["trade_plan"]["stop_loss"] == 105.71
+    # Post-mortem stop cap (entry_policy_v2): the stop is capped at
+    # entry + 3% (was 105.71, an 8.61% stop from the recent high) and the
+    # 1R/2R targets follow the capped risk, so TP1/TP2 move with it.
+    assert latest["trade_plan"]["take_profit_1"] == 94.27
+    assert latest["trade_plan"]["take_profit_2"] == 91.29
+    assert latest["trade_plan"]["stop_loss"] == 100.24
     assert latest["trade_plan"]["leverage"] is None
 
     live_metrics = scanner.active_candidates[SYMBOL]["metrics"]
