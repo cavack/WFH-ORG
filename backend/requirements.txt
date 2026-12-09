@@ -3,11 +3,14 @@ fastapi==0.140.0
 uvicorn[standard]==0.52.4
 # Keep security-sensitive transitive dependencies explicit so audit fixes cannot
 # be lost during exchange-client upgrades.
-aiohttp==3.14.3
+aiohttp==3.14.4
+multidict==6.9.1
+urllib3==2.8.0
+certifi==2026.10.18
 httpx==0.28.1
 
 # Crypto Exchange Integration
-ccxt==4.5.74
+ccxt==4.5.87
 cryptography==50.0.0
 
 # Data Processing
