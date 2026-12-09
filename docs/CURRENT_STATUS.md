@@ -43,7 +43,7 @@ Protected calibration remains unchanged unless separately scientifically validat
 
 - `ENTRY_READY >= 78`
 - `FORMING >= 55`
-- Anti-Chase `1.2 ATR`
+- Anti-Chase `2 ATR`
 
 ## Integration status
 

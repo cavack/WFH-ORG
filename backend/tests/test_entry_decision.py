@@ -96,11 +96,88 @@ def test_extended_move_is_late_even_when_other_evidence_is_strong() -> None:
     metrics = strong_metrics()
     metrics["anti_chase"] = {
         "available": True,
-        "cross_timeframe": {"max_post_break_extension_atr": 1.35},
+        "cross_timeframe": {"max_post_break_extension_atr": 2.35},
     }
     packet = decide(metrics, status="TRIGGERED")
     assert packet["decision"] == "LATE"
     assert "ANTI_CHASE_HARD_BLOCK" in packet["block_reasons"]
+
+
+def test_bb_case_without_cross_confirmation_is_entry_ready() -> None:
+    # BB, 2026-12-09 19:31:09 Tehran: readiness 78.09 with timing 15 and
+    # extension 1.96, blocked pre-rebalance by the hard cross gate and the
+    # 1.2 ATR anti-chase block. With cross soft and the block at 2.0 ATR,
+    # the same evidence is ENTRY_READY.
+    metrics = strong_metrics()
+    metrics["breakdown_confirmation"] = {"confirmation_exchange_15m": False}
+    metrics["anti_chase"] = {
+        "available": True,
+        "cross_timeframe": {"max_post_break_extension_atr": 1.96},
+    }
+    packet = decide(metrics)
+    assert packet["decision"] == "ENTRY_READY"
+    assert packet["entry_readiness"] == pytest.approx(80.51, abs=0.01)
+    assert "CROSS_EXCHANGE_DISAGREEMENT" in packet["reason_codes"]
+    assert "ANTI_CHASE_HARD_BLOCK" not in packet["block_reasons"]
+
+
+def test_single_timeframe_timing_five_passes_the_timing_gate() -> None:
+    # Only the 1h timeframe confirms (timing 5); cross absent; cascade
+    # compensates to readiness 80.51. The >= 5 timing gate passes.
+    metrics = strong_metrics()
+    metrics["candle_features"]["15m"]["rsi_rollover"] = False
+    metrics["candle_features"]["5m"]["rsi_rollover"] = False
+    metrics["breakdown_confirmation"] = {"confirmation_exchange_15m": False}
+    metrics["cascade_intelligence"] = {
+        "status": "READY",
+        "readiness_points": 10,
+        "maximum_available": 10,
+    }
+    packet = decide(metrics)
+    assert packet["decision"] == "ENTRY_READY"
+    assert packet["entry_readiness"] == pytest.approx(80.51, abs=0.01)
+
+
+def test_zero_timing_does_not_pass_the_timing_gate() -> None:
+    # No timeframe confirms (timing 0); cross confirmed and cascade complete
+    # keep readiness at 80.51, but the timing gate must still block ENTRY_READY.
+    metrics = strong_metrics()
+    for timeframe in ("1h", "15m", "5m"):
+        metrics["candle_features"][timeframe]["rsi_rollover"] = False
+    metrics["cascade_intelligence"] = {
+        "status": "READY",
+        "readiness_points": 10,
+        "maximum_available": 10,
+    }
+    packet = decide(metrics)
+    assert packet["decision"] == "FORMING"
+    assert packet["entry_readiness"] == pytest.approx(80.51, abs=0.01)
+
+
+def test_extension_above_two_atr_still_blocks_with_anti_chase() -> None:
+    metrics = strong_metrics()
+    metrics["anti_chase"] = {
+        "available": True,
+        "cross_timeframe": {"max_post_break_extension_atr": 2.05},
+    }
+    packet = decide(metrics, status="TRIGGERED")
+    assert packet["decision"] == "LATE"
+    assert "ANTI_CHASE_HARD_BLOCK" in packet["block_reasons"]
+
+
+def test_execution_rejection_reason_is_surfaced_in_packet() -> None:
+    metrics = strong_metrics()
+    metrics["microstructure"]["approved"] = False
+    metrics["microstructure"]["reason"] = "sell flow not above buy flow"
+    packet = decide(metrics)
+    assert packet["decision"] == "FORMING"
+    assert packet["execution_rejection_reason"] == "sell flow not above buy flow"
+
+
+def test_execution_rejection_reason_absent_when_execution_passes() -> None:
+    packet = decide(strong_metrics())
+    assert packet["decision"] == "ENTRY_READY"
+    assert "execution_rejection_reason" not in packet
 
 
 def test_active_buying_and_weak_structure_do_not_promote() -> None:
@@ -158,7 +235,7 @@ def test_missing_execution_inputs_are_hard_blocked() -> None:
 
 def test_candle_feature_extension_is_used_for_anti_chase() -> None:
     metrics = strong_metrics()
-    metrics["candle_features"]["5m"]["extension_from_support_atr"] = 1.35
+    metrics["candle_features"]["5m"]["extension_from_support_atr"] = 2.35
     packet = decide(metrics, status="TRIGGERED")
     assert packet["decision"] == "LATE"
     assert "ANTI_CHASE_HARD_BLOCK" in packet["block_reasons"]
@@ -438,7 +515,7 @@ def test_anti_chase_still_converts_forming_to_late() -> None:
     metrics["candle_features"]["5m"]["rsi_rollover"] = False
     metrics["anti_chase"] = {
         "available": True,
-        "cross_timeframe": {"max_post_break_extension_atr": 1.35},
+        "cross_timeframe": {"max_post_break_extension_atr": 2.35},
     }
 
     packet = decide(metrics, status="PRE-TRIGGER")
@@ -558,7 +635,7 @@ def test_genuine_anti_chase_late_keeps_origin_when_readiness_later_drops() -> No
     extended = strong_metrics()
     extended["anti_chase"] = {
         "available": True,
-        "cross_timeframe": {"max_post_break_extension_atr": 1.35},
+        "cross_timeframe": {"max_post_break_extension_atr": 2.35},
     }
     first = build_entry_decision(
         extended,
@@ -610,7 +687,7 @@ def test_exhausted_replaces_prior_anti_chase_terminal_origin() -> None:
     metrics = strong_metrics()
     metrics["anti_chase"] = {
         "available": True,
-        "cross_timeframe": {"max_post_break_extension_atr": 1.35},
+        "cross_timeframe": {"max_post_break_extension_atr": 2.35},
     }
     previous = build_entry_decision(
         metrics,
@@ -654,7 +731,7 @@ def test_retained_exhausted_late_refreshes_current_measured_blockers() -> None:
     metrics = strong_metrics()
     metrics["anti_chase"] = {
         "available": True,
-        "cross_timeframe": {"max_post_break_extension_atr": 1.35},
+        "cross_timeframe": {"max_post_break_extension_atr": 2.35},
     }
     current = build_entry_decision(
         metrics,
@@ -675,7 +752,7 @@ def test_exhausted_preserves_measured_anti_chase_blocker() -> None:
     metrics = strong_metrics()
     metrics["anti_chase"] = {
         "available": True,
-        "cross_timeframe": {"max_post_break_extension_atr": 1.35},
+        "cross_timeframe": {"max_post_break_extension_atr": 2.35},
     }
 
     packet = decide(metrics, status="EXHAUSTED")
@@ -688,7 +765,7 @@ def test_stale_evidence_precedes_anti_chase_late_classification() -> None:
     metrics = strong_metrics()
     metrics["anti_chase"] = {
         "available": True,
-        "cross_timeframe": {"max_post_break_extension_atr": 1.8},
+        "cross_timeframe": {"max_post_break_extension_atr": 2.35},
     }
 
     packet = decide(metrics, status="PRE-TRIGGER", analysis_age=181.0)

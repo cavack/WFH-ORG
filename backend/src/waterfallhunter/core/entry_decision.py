@@ -30,7 +30,7 @@ class EntryDecisionPolicy:
     entry_ready_minimum: float = 78.0
     max_analysis_age_seconds: float = 180.0
     max_reference_age_seconds: float = 60.0
-    anti_chase_hard_block_atr: float = 1.2
+    anti_chase_hard_block_atr: float = 2.0
     maximum_spread_pct: float = 0.30
     maximum_slippage_pct: float = 0.30
     # Post-mortem stop policy (LBank USDT-perp short positions, 2026-09-14..2026-10-14):
@@ -760,7 +760,6 @@ def _base_decision(
     direction_ok: bool,
     timing_ok: bool,
     execution_ok: bool,
-    cross_ok: bool,
     trade_plan_ok: bool,
     policy: EntryDecisionPolicy,
 ) -> str:
@@ -773,7 +772,7 @@ def _base_decision(
     gates_pass = (
         readiness >= policy.entry_ready_minimum
         and coverage_pct >= 65.0
-        and direction_ok and timing_ok and execution_ok and cross_ok and trade_plan_ok
+        and direction_ok and timing_ok and execution_ok and trade_plan_ok
     )
     if gates_pass:
         decision = "ACTIVE" if status == "TRIGGERED" else "ENTRY_READY"
@@ -1000,8 +999,8 @@ def build_entry_decision(
     decision = _base_decision(
         block_reasons=block_reasons, anti_chase_late=anti_chase_late,
         status=status, readiness=readiness,
-        coverage_pct=coverage_pct, direction_ok=direction_ok, timing_ok=timing >= 10.0,
-        execution_ok=execution_ok, cross_ok=cross_ok, trade_plan_ok=trade_plan_ok, policy=policy,
+        coverage_pct=coverage_pct, direction_ok=direction_ok, timing_ok=timing >= 5.0,
+        execution_ok=execution_ok, trade_plan_ok=trade_plan_ok, policy=policy,
     )
     score_v2_showing, score_v2_evidence = _score_v2_showing(metrics, policy)
     if (
@@ -1065,6 +1064,10 @@ def build_entry_decision(
     leverage_advisory = _leverage_advisory(metrics)
     if leverage_advisory is not None:
         packet["leverage_advisory"] = leverage_advisory
+    if not execution_ok:
+        rejection_reason = execution_packet.get("reason")
+        if isinstance(rejection_reason, str) and rejection_reason:
+            packet["execution_rejection_reason"] = rejection_reason
     if lifecycle_id is not None:
         packet["lifecycle_id"] = lifecycle_id
     if decision == "LATE" and late_origin is not None:

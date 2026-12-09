@@ -567,9 +567,22 @@ class MicrostructureAnalyzer:
             and exit_slippage is not None
             and exit_slippage <= 0.3
         )
+        # The spread reason uses the decision execution gate's canonical
+        # cap (EntryDecisionPolicy.maximum_spread_pct = 0.30%), which is
+        # stricter than this analyzer's own 0.5% approval bound: a spread
+        # in (0.30, 0.50] leaves approved True but still fails the gate,
+        # so the reason must name it for the decision packet to surface.
         reason = (
             "insufficient executable bid depth" if geometry["sell_vwap"] is None
             else "insufficient executable ask depth" if geometry["buy_vwap"] is None
+            else "market not executable" if not filters["executable"]
+            else "spoofing detected" if geometry["spoofing"]
+            else "sell flow not above buy flow" if not flow["sell_flow"] > flow["buy_flow"]
+            else "spread above 0.3%" if geometry["spread_pct"] > 0.3
+            else "entry slippage missing" if entry_slippage is None
+            else "entry slippage above 0.3%" if entry_slippage > 0.3
+            else "exit slippage missing" if exit_slippage is None
+            else "exit slippage above 0.3%" if exit_slippage > 0.3
             else None
         )
         bid_change = self._change_pct(geometry["bid_depth"], geometry["initial_bid_depth"])

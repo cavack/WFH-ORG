@@ -17,6 +17,27 @@ class FreshExchange:
         return [{"timestamp": now, "side": "sell", "price": 10.0, "amount": 1.0} for _ in range(20)]
 
 
+def _analyze_book(book, executable_notional=50.0):
+    """Run the analyzer on a static book with 20 one-unit sell trades.
+
+    Shared by the slippage and spread-reason tests so the exchange stub
+    and analyze call are written once.
+    """
+
+    class DepthExchange:
+        async def fetch_order_book(self, symbol, limit):
+            return {**book, "timestamp": int(time.time() * 1000)}
+
+        async def fetch_trades(self, symbol, limit):
+            timestamp = int(time.time() * 1000)
+            return [{"timestamp": timestamp, "side": "sell", "price": 10.0, "amount": 1.0} for _ in range(20)]
+
+    return asyncio.run(MicrostructureAnalyzer(executable_notional=executable_notional).analyze(
+        DepthExchange(), "TEST/USDT:USDT", book,
+        {"limits": {"amount": {"min": 0.01}, "cost": {"min": 1.0}}, "contractSize": 1},
+    ))
+
+
 def test_microstructure_rejects_a_stale_initial_orderbook_snapshot():
     result = asyncio.run(MicrostructureAnalyzer().analyze(
         FreshExchange(), "TEST/USDT:USDT",
@@ -41,18 +62,7 @@ def test_microstructure_reports_real_entry_and_exit_vwap_slippage():
         "bids": [[10.0, 2.0], [9.9, 10.0]],
         "asks": [[10.1, 2.0], [10.2, 10.0]],
     }
-    class DepthExchange:
-        async def fetch_order_book(self, symbol, limit):
-            return {**book, "timestamp": int(time.time() * 1000)}
-
-        async def fetch_trades(self, symbol, limit):
-            timestamp = int(time.time() * 1000)
-            return [{"timestamp": timestamp, "side": "sell", "price": 10.0, "amount": 1.0} for _ in range(20)]
-
-    result = asyncio.run(MicrostructureAnalyzer(executable_notional=50.0).analyze(
-        DepthExchange(), "TEST/USDT:USDT", book,
-        {"limits": {"amount": {"min": 0.01}, "cost": {"min": 1.0}}, "contractSize": 1},
-    ))
+    result = _analyze_book(book)
 
     expected_sell_vwap = 50.0 / (2.0 + 30.0 / 9.9)
     expected_buy_vwap = 50.0 / (2.0 + 29.8 / 10.2)
@@ -72,6 +82,23 @@ def test_microstructure_reports_real_entry_and_exit_vwap_slippage():
     assert len(result["source_capture"]["orderbook_snapshots"]) == 3
     assert result["source_capture"]["market_filters_captured"] is True
     assert result["source_capture"]["market"]["contractSize"] == 1
+
+
+def test_microstructure_names_tighter_spread_rejection_between_policy_and_approval_caps():
+    now = int(time.time() * 1000)
+    book = {
+        "timestamp": now,
+        "bids": [[10.0, 5.0], [9.99, 10.0]],
+        "asks": [[10.04, 5.0], [10.05, 10.0]],
+    }
+    result = _analyze_book(book)
+
+    # Spread 0.3984% sits between the decision policy cap (0.30%) and the
+    # analyzer's own approval bound (0.50%): the market is approved here,
+    # but the decision execution gate rejects it, so the reason must name it.
+    assert result["approved"] is True
+    assert result["spread_pct"] == pytest.approx(0.3984, abs=0.001)
+    assert result["reason"] == "spread above 0.3%"
 
 
 def test_source_capture_keeps_every_orderbook_level_consumed_by_production():
