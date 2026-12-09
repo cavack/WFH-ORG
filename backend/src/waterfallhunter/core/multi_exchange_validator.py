@@ -387,7 +387,7 @@ class MultiExchangeValidator:
         microstructure: dict[str, Any],
         market_info: dict[str, Any],
     ) -> str:
-        if status not in {"PRE-TRIGGER", "ARMED", "TRIGGERED"}:
+        if status not in {"FUEL-RICH", "PRE-TRIGGER", "ARMED", "TRIGGERED"}:
             return status
         setup, capture, reference = self._position_setup_from_candle_capture(
             candle_results=candle_results,
@@ -3043,18 +3043,34 @@ class MultiExchangeValidator:
             )
         )
 
+        attach_status = status
+        if status == "WATCH":
+            # The hunter lifecycle state (FUEL-RICH / PRE-TRIGGER) never
+            # reaches the attach gate through _suggested_status, which only
+            # returns WATCH / ARMED / TRIGGERED. Use the observational state
+            # as the attach status so a candidate for ENTRY READY gets a
+            # trade plan built; the returned suggested_status is unchanged.
+            observational_state = self._observational_status(strategy_stages)
+            if observational_state in {"FUEL-RICH", "PRE-TRIGGER"}:
+                attach_status = observational_state
+
         metrics[
             "total_score"
         ] = base_score
 
-        status = self._attach_position_setup_from_capture(
+        attached_status = self._attach_position_setup_from_capture(
             metrics,
-            status=status,
+            status=attach_status,
             candle_results=candle_results,
             ticker=ticker,
             microstructure=microstructure,
             market_info=market_info,
         )
+        # A demotion applies only when the attach ran for the returned
+        # status itself (ARMED / TRIGGERED); a FUEL-RICH / PRE-TRIGGER
+        # attach never demotes the returned WATCH.
+        if attach_status == status:
+            status = attached_status
 
         return finish_runtime(
             {
