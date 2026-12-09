@@ -418,6 +418,244 @@ def test_catalog_refresh_reports_candidates_removed_from_active_universe(monkeyp
     assert removed[0][symbol]["metrics"]["exchange"] == "binance"
 
 
+def test_catalog_fetch_retries_then_recovers(tmp_path, monkeypatch):
+    scanner = LBankCatalogScanner(db_adapter=None)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+    symbol = "RETRY/USDT:USDT"
+    calls = []
+
+    async def fetch():
+        calls.append(1)
+        if len(calls) < 3:
+            return []
+        return [{
+            "symbol": symbol,
+            "last_price": 0.1,
+            "quote_volume": 3_000_000.0,
+            "is_meme": False,
+            "contract_size": 1.0,
+            "scan_eligible": True,
+        }]
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", fetch)
+    asyncio.run(scanner.update_catalog())
+
+    assert len(calls) == 3
+    assert symbol in scanner.active_candidates
+    assert scanner.last_successful_refresh_at is not None
+    assert scanner.catalog_from_cache is False
+
+
+def test_catalog_fetch_failure_falls_back_to_db_catalog(tmp_path, monkeypatch):
+    db = _db(tmp_path / "catalog-fallback.db")
+    scanner = LBankCatalogScanner(db_adapter=db)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+
+    db.update_candidates(
+        {
+            "CACHED/USDT:USDT": {
+                "last_price": 0.2,
+                "quote_volume": 4_000_000,
+                "is_meme": True,
+                "scan_eligible": True,
+            },
+            "LOWVOL/USDT:USDT": {
+                "last_price": 0.2,
+                "quote_volume": 100_000,
+                "is_meme": False,
+                "scan_eligible": False,
+            },
+        }
+    )
+
+    calls = []
+
+    async def fetch():
+        calls.append(1)
+        return []
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", fetch)
+    asyncio.run(scanner.update_catalog())
+
+    # Every attempt ran, then the DB cache was used.
+    assert len(calls) == scanner.catalog_fetch_max_attempts
+    assert set(scanner.active_candidates) == {"CACHED/USDT:USDT"}
+
+    active = scanner.active_candidates["CACHED/USDT:USDT"]
+    assert active["lifecycle_id"] == 1
+    assert active["status"] == "WATCH"
+    assert active["scan_eligible"] is True
+    assert scanner.catalog_from_cache is True
+
+    # The health contract: catalog_age_seconds is a number, not null.
+    assert scanner.last_successful_refresh_at is not None
+    catalog_age = time.time() - scanner.last_successful_refresh_at
+    assert isinstance(catalog_age, float)
+    assert catalog_age <= 25_200
+
+    # Fallback is read-only: the DB rows are untouched.
+    assert db.get_catalog_symbols() == {
+        "CACHED/USDT:USDT",
+        "LOWVOL/USDT:USDT",
+    }
+
+
+def test_catalog_fallback_with_untimestamped_db_rows_stays_degraded(tmp_path, monkeypatch):
+    """Codex P2 (PR #69, second round): when no DB row carries a usable
+    last_seen_at (the schema permits NULL), the fallback must not
+    substitute the current time — that would make an untimestamped cache
+    read as fresh for the whole health window. Candidates still load so
+    the backend keeps evaluating, but freshness stays unknown
+    (last_successful_refresh_at None) so health reports degraded."""
+    db_path = tmp_path / "catalog-fallback-untimestamped.db"
+    db = _db(db_path)
+    scanner = LBankCatalogScanner(db_adapter=db)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+
+    db.update_candidates(
+        {
+            "CACHED/USDT:USDT": {
+                "last_price": 0.2,
+                "quote_volume": 4_000_000,
+                "is_meme": True,
+                "scan_eligible": True,
+            },
+        }
+    )
+
+    # The schema permits NULL last_seen_at: strip the timestamps the
+    # writer just stored, so the fallback faces an untimestamped cache.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("UPDATE lbank_catalog SET last_seen_at = NULL")
+        conn.commit()
+
+    async def fetch():
+        return []
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", fetch)
+    asyncio.run(scanner.update_catalog())
+
+    # Candidates still load, but freshness stays unknown.
+    assert set(scanner.active_candidates) == {"CACHED/USDT:USDT"}
+    assert scanner.catalog_from_cache is True
+    assert scanner.last_successful_refresh_at is None
+
+
+def test_failed_periodic_refresh_keeps_live_candidates(tmp_path, monkeypatch):
+    """Codex P2 (PR #69): a failed periodic refresh must not replace live
+    candidates with DB-only projections, which drop live timestamps,
+    metrics and enrichment and would publish as unavailable."""
+    db = _db(tmp_path / "catalog-fallback-live.db")
+    scanner = LBankCatalogScanner(db_adapter=db)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+    symbol = "LIVE/USDT:USDT"
+
+    async def live_fetch():
+        return [{
+            "symbol": symbol,
+            "last_price": 0.3,
+            "quote_volume": 6_000_000.0,
+            "is_meme": True,
+            "contract_size": 1.0,
+            "scan_eligible": True,
+        }]
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", live_fetch)
+    asyncio.run(scanner.update_catalog())
+    assert symbol in scanner.active_candidates
+    live_entry = dict(scanner.active_candidates[symbol])
+    live_refresh_at = scanner.last_successful_refresh_at
+    assert scanner.catalog_from_cache is False
+
+    async def failing_fetch():
+        return []
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", failing_fetch)
+    asyncio.run(scanner.update_catalog())
+
+    # Live entries are preserved exactly; no DB fallback happened.
+    assert scanner.active_candidates[symbol] == live_entry
+    assert scanner.catalog_from_cache is False
+    assert scanner.last_successful_refresh_at == live_refresh_at
+
+
+def test_catalog_fetch_retry_count_is_bounded(monkeypatch):
+    scanner = LBankCatalogScanner(db_adapter=None)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+    calls = []
+
+    async def fetch():
+        calls.append(1)
+        return []
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", fetch)
+    asyncio.run(scanner.update_catalog())
+
+    assert len(calls) == scanner.catalog_fetch_max_attempts == 3
+    assert scanner.active_candidates == {}
+    assert scanner.last_successful_refresh_at is None
+    assert scanner.catalog_from_cache is False
+
+
+def test_catalog_fallback_with_empty_db_leaves_no_catalog(tmp_path, monkeypatch):
+    db = _db(tmp_path / "catalog-fallback-empty.db")
+    scanner = LBankCatalogScanner(db_adapter=db)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+
+    async def fetch():
+        return []
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", fetch)
+    asyncio.run(scanner.update_catalog())
+
+    assert scanner.active_candidates == {}
+    assert scanner.last_successful_refresh_at is None
+    assert scanner.catalog_from_cache is False
+
+
+def test_live_refresh_after_fallback_clears_cache_flag(tmp_path, monkeypatch):
+    db = _db(tmp_path / "catalog-fallback-clear.db")
+    scanner = LBankCatalogScanner(db_adapter=db)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+    symbol = "CACHED/USDT:USDT"
+
+    db.update_candidates(
+        {
+            symbol: {
+                "last_price": 0.2,
+                "quote_volume": 4_000_000,
+                "is_meme": True,
+                "scan_eligible": True,
+            },
+        }
+    )
+
+    async def failing_fetch():
+        return []
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", failing_fetch)
+    asyncio.run(scanner.update_catalog())
+    assert scanner.catalog_from_cache is True
+    assert symbol in scanner.active_candidates
+
+    async def live_fetch():
+        return [{
+            "symbol": symbol,
+            "last_price": 0.25,
+            "quote_volume": 5_000_000.0,
+            "is_meme": True,
+            "contract_size": 1.0,
+            "scan_eligible": True,
+        }]
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", live_fetch)
+    monkeypatch.setattr(scanner, "_enrich_dex_context", lambda _symbols: asyncio.sleep(0))
+    asyncio.run(scanner.update_catalog())
+
+    assert scanner.catalog_from_cache is False
+    assert scanner.active_candidates[symbol]["last_price"] == 0.25
+
+
 def test_catalog_refresh_projects_canonical_lifecycle_into_active_candidate(tmp_path, monkeypatch):
     db = _db(tmp_path / "catalog-lifecycle.db")
     scanner = LBankCatalogScanner(db_adapter=db)
