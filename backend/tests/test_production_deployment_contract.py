@@ -119,6 +119,7 @@ def test_production_deploy_requires_explicit_main_dispatch_after_ci() -> None:
         "dependency-audit",
         "container-validation",
         "repository-hygiene",
+        "governance",
     ]
     assert deploy_job_contract["if"] == (
         "${{ github.event_name == 'workflow_dispatch' && "
