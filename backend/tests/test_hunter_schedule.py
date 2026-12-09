@@ -70,7 +70,7 @@ def test_deadline_schedule_start_to_start_intervals_and_promotion_expedite() -> 
     candidates = {"X": {"status": "WATCH"}}
     schedule.sync(candidates, now=100.0)
     schedule.mark_started("X", "WATCH", now=100.0)
-    assert schedule.seconds_until_next_due(candidates, now=100.0, in_flight=set()) == 150.0
+    assert schedule.seconds_until_next_due(candidates, now=100.0, in_flight=set()) == 60.0
 
     candidates["X"]["status"] = "PRE-TRIGGER"
     schedule.sync(candidates, now=110.0)
@@ -117,9 +117,9 @@ def test_state_evaluation_intervals_are_bounded_runtime_budgets() -> None:
     assert interval("TRIGGERED") == 15.0
     assert interval("ARMED") == 15.0
     assert interval("PRE-TRIGGER") == 30.0
-    assert interval("FUEL-RICH") == 90.0
-    assert interval("WATCH") == 150.0
-    assert interval("UNKNOWN") == 150.0
+    assert interval("FUEL-RICH") == 45.0
+    assert interval("WATCH") == 60.0
+    assert interval("UNKNOWN") == 60.0
 
 
 def test_deadline_schedule_reserves_one_slot_for_due_watch_work() -> None:

@@ -1012,6 +1012,7 @@ class WebSocketManager:
                 # decision data for every subscriber. The instance is detached
                 # below and the transport close finishes in the background.
                 close_abandoned = True
+                self.exchange_close_timeouts += 1
                 logger.warning(
                     "Shared evidence exchange close timed out for %s; "
                     "abandoning instance and completing retirement",

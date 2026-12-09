@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     # Telegram signal generation. Default OFF so adding the code cannot
     # silently increase production LBank request volume.
     lbank_execution_shadow_enabled: bool = False
-    lbank_execution_shadow_batch_size: int = 8
+    lbank_execution_shadow_batch_size: int = 16
     lbank_execution_shadow_interval_seconds: float = 60.0
     lbank_execution_shadow_success_recheck_seconds: float = 1800.0
     lbank_execution_shadow_failure_recheck_seconds: float = 600.0

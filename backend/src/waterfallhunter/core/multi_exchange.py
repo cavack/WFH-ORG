@@ -31,9 +31,10 @@ def is_usdt_linear_perpetual(market: Dict[str, Any] | None) -> bool:
 #   raw kline endpoints return 403), so the LBank step falls through on
 #   any kline request and only serves tickers / order books. The chain
 #   probes per-venue availability instead of assuming it:
-#   get_confirmation_exchange probes 15m klines (1 candle) before
-#   returning a venue, so LBank is skipped as a confirmation exchange
-#   and the fall-through lands on a kline-capable venue.
+#   get_confirmation_exchange probes 15m klines (20 candles, with a
+#   depth check) before returning a venue, so LBank is skipped as a
+#   confirmation exchange and the fall-through lands on a kline-capable
+#   venue.
 # - Perp USDT futures only, isolated margin only: the
 #   is_usdt_linear_perpetual gate admits active linear USDT-settled
 #   swaps and _map_symbol never lists a bare XXX/USDT spot candidate.
@@ -61,6 +62,15 @@ PRICE_DATA_FALLBACK_CHAIN = [
 class MultiExchangeGateway:
     derivatives_request_timeout_seconds = 10.0
 
+    # Confirmation-probe bounds (data-speed fix 2026-12-09). The serial
+    # probe used a 10s per-request CCXT timeout with no total deadline,
+    # so a hung venue could stall one evaluation for ~60s. The probe now
+    # runs venues concurrently under one 5s total deadline, and a venue's
+    # kline verdict is cached 5 minutes.
+    confirmation_probe_total_deadline_seconds = 5.0
+    confirmation_probe_history_limit = 20
+    confirmation_probe_verdict_ttl_seconds = 300.0
+
     ccxt_exchange_aliases = {
         "gateio": "gate",
     }
@@ -72,6 +82,10 @@ class MultiExchangeGateway:
             ex: False
             for ex in self.priority_chain
         }
+        self._confirmation_probe_cache: Dict[
+            tuple[str, str], tuple[float, bool]
+        ] = {}
+        self._confirmation_probe_semaphore = asyncio.Semaphore(4)
 
     @classmethod
     def _ccxt_exchange_id(cls, ex_name: str) -> str:
@@ -539,80 +553,108 @@ class MultiExchangeGateway:
         reference_price: float | None = None,
         max_deviation_pct: float = 5.0,
     ):
-        for name in self.priority_chain:
-            if name == exclude_name:
-                continue
+        """Probe venues concurrently; return the first serving 15m klines.
 
-            exchange = await self._get_exchange(
-                name
-            )
+        Venues are probed in priority order. The first whose 15m kline
+        probe returns at least ``confirmation_probe_history_limit`` rows
+        wins. The whole probe is bounded by
+        ``confirmation_probe_total_deadline_seconds`` and each venue's
+        kline verdict is cached for
+        ``confirmation_probe_verdict_ttl_seconds`` so a healthy venue is
+        not re-probed on every evaluation. A venue returning fewer rows
+        is skipped: the candle analyzer needs 20 closed candles, so a
+        thin-history venue would be rejected there without retry.
+        """
+        venues = [
+            name for name in self.priority_chain if name != exclude_name
+        ]
 
-            if self._markets_loaded[
-                name
-            ]:
-                mapped = self._map_symbol(
-                    symbol,
-                    exchange.markets,
-                )
-
-                if mapped:
-                    if reference_price is not None:
-                        try:
-                            ticker = (
-                                await exchange
-                                .fetch_ticker(
-                                    mapped
-                                )
-                            )
-                        except Exception:
-                            continue
-
-                        if not self._price_is_compatible(
-                            ticker,
-                            reference_price,
-                            max_deviation_pct,
-                        ):
-                            continue
-
-                    # Probe 15m klines before returning: a venue whose
-                    # kline fetch raises (LBank publishes no public
-                    # futures klines — CCXT fetch_ohlcv raises
-                    # BadSymbol on every swap symbol, verified
-                    # 2026-12-09) must never be the confirmation
-                    # exchange. Fall through to the next venue,
-                    # mirroring the primary path. One candle is enough:
-                    # the probe only proves the endpoint accepts the
-                    # symbol; the candle analyzer still requires 20
-                    # closed candles before it can confirm.
+        async def _probe_venue(name: str):
+            async with self._confirmation_probe_semaphore:
+                exchange = await self._get_exchange(name)
+                if not self._markets_loaded[name]:
+                    return None
+                mapped = self._map_symbol(symbol, exchange.markets)
+                if not mapped:
+                    return None
+                if reference_price is not None:
                     try:
-                        rows = await exchange.fetch_ohlcv(
-                            mapped, timeframe="15m", limit=1
-                        )
-                    except Exception as exc:
-                        logger.debug(
-                            "[CONFIRMATION SKIP] %s failed 15m kline probe for %s: %s",
-                            name,
-                            symbol,
-                            exc,
-                        )
-                        continue
-                    if not rows:
-                        logger.debug(
-                            "[CONFIRMATION SKIP] %s returned no 15m klines for %s",
-                            name,
-                            symbol,
-                        )
-                        continue
-
-                    return (
-                        exchange,
+                        ticker = await exchange.fetch_ticker(mapped)
+                    except Exception:
+                        return None
+                    if not self._price_is_compatible(
+                        ticker, reference_price, max_deviation_pct
+                    ):
+                        return None
+                cache_key = (symbol, name)
+                cached = self._confirmation_probe_cache.get(cache_key)
+                if cached is not None:
+                    cached_at, cached_ok = cached
+                    if (
+                        time.monotonic() - cached_at
+                        < self.confirmation_probe_verdict_ttl_seconds
+                    ):
+                        if cached_ok:
+                            return (exchange, mapped)
+                        return None
+                try:
+                    rows = await exchange.fetch_ohlcv(
                         mapped,
+                        timeframe="15m",
+                        limit=self.confirmation_probe_history_limit,
                     )
+                except Exception as exc:
+                    logger.debug(
+                        "[CONFIRMATION SKIP] %s failed 15m kline probe for %s: %s",
+                        name,
+                        symbol,
+                        exc,
+                    )
+                    self._confirmation_probe_cache[cache_key] = (
+                        time.monotonic(),
+                        False,
+                    )
+                    return None
+                if not rows or len(rows) < self.confirmation_probe_history_limit:
+                    logger.debug(
+                        "[CONFIRMATION SKIP] %s returned %d 15m klines for %s (need %d)",
+                        name,
+                        len(rows or []),
+                        symbol,
+                        self.confirmation_probe_history_limit,
+                    )
+                    self._confirmation_probe_cache[cache_key] = (
+                        time.monotonic(),
+                        False,
+                    )
+                    return None
+                self._confirmation_probe_cache[cache_key] = (
+                    time.monotonic(),
+                    True,
+                )
+                return (exchange, mapped)
 
-        return (
-            None,
-            None,
-        )
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(_probe_venue(name) for name in venues),
+                    return_exceptions=True,
+                ),
+                timeout=self.confirmation_probe_total_deadline_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[CONFIRMATION PROBE] total deadline %.1fs exceeded for %s",
+                self.confirmation_probe_total_deadline_seconds,
+                symbol,
+            )
+            return (None, None)
+        for result in results:
+            if isinstance(result, Exception):
+                continue
+            if result is not None:
+                return result
+        return (None, None)
 
     async def fetch_derivatives_context(
         self,

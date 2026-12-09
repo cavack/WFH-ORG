@@ -66,6 +66,14 @@ _OKX_BASE_ALIASES = {
 class DirectDerivativesClient:
     """Fetch complete derivatives packets from public exchange REST APIs."""
 
+    # Total deadline for one fallback sweep (data-speed fix 2026-12-09):
+    # serial Binance -> OKX -> Bybit with a 10s per-request timeout could
+    # take ~30s when venues hang. A venue that failed for this symbol
+    # recently is skipped for 5 minutes; a success clears the cache.
+    # Serial priority order is unchanged.
+    TOTAL_DEADLINE_SECONDS = 8.0
+    VENUE_FAILURE_CACHE_TTL_SECONDS = 300.0
+
     BINANCE_BASE_URL = "https://fapi.binance.com"
     OKX_BASE_URL = "https://www.okx.com"
     BYBIT_BASE_URL = "https://api.bybit.com"
@@ -76,6 +84,7 @@ class DirectDerivativesClient:
         self._semaphore = asyncio.Semaphore(4)
         self._okx_pacing: dict[str, float] = {}
         self._okx_pacing_lock = asyncio.Lock()
+        self._venue_failure_cache: dict[tuple[str, str], float] = {}
 
     async def _pace_okx(self, endpoint: str) -> None:
         """Space requests to one OKX endpoint at least 0.25s apart.
@@ -463,6 +472,12 @@ class DirectDerivativesClient:
         ``source_exchange`` is ``direct:<venue>`` and ``fallback_attempts``
         lists every venue tried before the winning one (or all of them when
         no venue produced a complete packet).
+
+        The sweep is bounded by ``TOTAL_DEADLINE_SECONDS``: a hung venue
+        cannot stall one evaluation for ~30s. A venue that failed for this
+        symbol recently is skipped for ``VENUE_FAILURE_CACHE_TTL_SECONDS``
+        (a success clears the cache for the symbol); the serial priority
+        order is unchanged.
         """
         started_at = time.time() if retrieved_at is None else float(retrieved_at)
         fetchers = (
@@ -473,54 +488,107 @@ class DirectDerivativesClient:
         attempted: list[dict[str, Any]] = []
         timeout = httpx.Timeout(self._timeout_seconds)
         async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
-            for venue, fetcher in fetchers:
-                rows, fetch_reason = await fetcher(client, market_id)
-                if rows is None:
+
+            async def _attempt_all() -> dict[str, Any] | None:
+                for venue, fetcher in fetchers:
+                    failure_key = (market_id, venue)
+                    cached_failed_at = self._venue_failure_cache.get(failure_key)
+                    if (
+                        cached_failed_at is not None
+                        and time.monotonic() - cached_failed_at
+                        < self.VENUE_FAILURE_CACHE_TTL_SECONDS
+                    ):
+                        attempted.append(
+                            {
+                                "exchange": f"direct:{venue}",
+                                "mapped_symbol": market_id,
+                                "market_id": market_id,
+                                "retrieved_at": time.time(),
+                                "reason": (
+                                    f"direct {venue} skipped: "
+                                    "failed recently (cached)"
+                                ),
+                            }
+                        )
+                        continue
+                    rows, fetch_reason = await fetcher(client, market_id)
+                    if rows is None:
+                        self._venue_failure_cache[failure_key] = time.monotonic()
+                        attempted.append(
+                            {
+                                "exchange": f"direct:{venue}",
+                                "mapped_symbol": market_id,
+                                "market_id": market_id,
+                                "retrieved_at": time.time(),
+                                "reason": fetch_reason
+                                or f"direct {venue} fetch failed",
+                            }
+                        )
+                        continue
+                    evaluated_at = time.time()
+                    result = analyzer.evaluate_binance_rows(
+                        mapped_symbol=market_id,
+                        market_id=market_id,
+                        funding_rows=rows["funding_rows"],
+                        taker_rows=rows["taker_rows"],
+                        top_trader_rows=rows["top_trader_rows"],
+                        open_interest_rows=rows["open_interest_rows"],
+                        retrieved_at=evaluated_at,
+                    )
+                    if result.get("available"):
+                        # Only the winning venue's own stale failure is
+                        # forgotten: a success here says nothing about the
+                        # venues that failed earlier in this sweep.
+                        self._venue_failure_cache.pop((market_id, venue), None)
+                        # evaluate_binance_rows labels every packet "binance";
+                        # record the venue that actually produced these rows.
+                        result["source_exchange"] = f"direct:{venue}"
+                        result["fallback_attempts"] = list(attempted)
+                        result["source_capture"] = {
+                            "provider": f"direct:{venue}",
+                            "mapped_symbol": market_id,
+                            "market_id": market_id,
+                            "retrieved_at": evaluated_at,
+                            "funding_rows": rows["funding_rows"],
+                            "taker_rows": rows["taker_rows"],
+                            "top_trader_rows": rows["top_trader_rows"],
+                            "open_interest_rows": rows["open_interest_rows"],
+                        }
+                        return result
+                    self._venue_failure_cache[failure_key] = time.monotonic()
                     attempted.append(
                         {
                             "exchange": f"direct:{venue}",
                             "mapped_symbol": market_id,
                             "market_id": market_id,
-                            "retrieved_at": time.time(),
-                            "reason": fetch_reason or f"direct {venue} fetch failed",
+                            "retrieved_at": evaluated_at,
+                            "reason": str(
+                                result.get("reason", "incomplete direct packet")
+                            ),
                         }
                     )
-                    continue
-                evaluated_at = time.time()
-                result = analyzer.evaluate_binance_rows(
-                    mapped_symbol=market_id,
-                    market_id=market_id,
-                    funding_rows=rows["funding_rows"],
-                    taker_rows=rows["taker_rows"],
-                    top_trader_rows=rows["top_trader_rows"],
-                    open_interest_rows=rows["open_interest_rows"],
-                    retrieved_at=evaluated_at,
+                return None
+
+            try:
+                packet = await asyncio.wait_for(
+                    _attempt_all(), timeout=self.TOTAL_DEADLINE_SECONDS
                 )
-                if result.get("available"):
-                    # evaluate_binance_rows labels every packet "binance";
-                    # record the venue that actually produced these rows.
-                    result["source_exchange"] = f"direct:{venue}"
-                    result["fallback_attempts"] = list(attempted)
-                    result["source_capture"] = {
-                        "provider": f"direct:{venue}",
-                        "mapped_symbol": market_id,
-                        "market_id": market_id,
-                        "retrieved_at": evaluated_at,
-                        "funding_rows": rows["funding_rows"],
-                        "taker_rows": rows["taker_rows"],
-                        "top_trader_rows": rows["top_trader_rows"],
-                        "open_interest_rows": rows["open_interest_rows"],
-                    }
-                    return result
+            except asyncio.TimeoutError:
                 attempted.append(
                     {
-                        "exchange": f"direct:{venue}",
+                        "exchange": "direct:deadline",
                         "mapped_symbol": market_id,
                         "market_id": market_id,
-                        "retrieved_at": evaluated_at,
-                        "reason": str(result.get("reason", "incomplete direct packet")),
+                        "retrieved_at": time.time(),
+                        "reason": (
+                            "direct-exchange derivatives fetch exceeded "
+                            f"{self.TOTAL_DEADLINE_SECONDS}s total deadline"
+                        ),
                     }
                 )
+                packet = None
+            if packet is not None:
+                return packet
         return {
             "available": False,
             "reason": "no complete live direct-exchange derivatives source",
@@ -530,8 +598,6 @@ class DirectDerivativesClient:
             "retrieved_at": started_at,
             "fallback_attempts": attempted,
         }
-
-    # -- OKX public REST liquidations -------------------------------------
 
     async def fetch_okx_liquidations(
         self,
