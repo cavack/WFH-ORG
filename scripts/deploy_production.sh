@@ -68,9 +68,24 @@ assert_clean_deploy_worktree() {
 }
 
 assert_monitoring_bind_files_readable() {
-  docker compose run --rm --no-deps --interactive=false -T \
-    --entrypoint /bin/promtool prometheus \
-    check config /etc/prometheus/prometheus.yml >/dev/null
+  # Plain `docker run` on purpose: the Compose `run` subcommand honours the
+  # Prometheus service's static application-network IP (172.20.0.10) and
+  # collides with the live container on upgrade deploys (dispatch run
+  # 48305649639: "Address already in use"). --network none guarantees no
+  # IP is requested at all; --user 65534:65534 keeps the genuine non-root
+  # readability proof (the service runs as 65534:65534). Both bind-mounted
+  # files are required: promtool loads rule_files from the config, so
+  # alerts.yml must be present for a real validation. The output is kept
+  # in MONITORING_VALIDATION_OUTPUT so the caller can surface the actual
+  # failure instead of a generic message.
+  MONITORING_VALIDATION_OUTPUT="$(
+    docker run --rm --network none --user 65534:65534 \
+      --entrypoint /bin/promtool \
+      -v "${WFH_DEPLOY_ROOT}/deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+      -v "${WFH_DEPLOY_ROOT}/deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+      prom/prometheus@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69 \
+      check config /etc/prometheus/prometheus.yml 2>&1
+  )"
 }
 
 configure_production_compose_topology() {
@@ -960,7 +975,7 @@ git checkout --detach "$WFH_DEPLOY_SHA"
 docker compose config --quiet
 assert_signal_only_runtime_boundary
 assert_monitoring_bind_files_readable \
-  || fail "Prometheus bind-mounted configuration is not readable by the non-root service"
+  || fail "Prometheus configuration validation failed: ${MONITORING_VALIDATION_OUTPUT:-<no output captured>}"
 
 load_tested_release_artifacts
 pin_target_release_images

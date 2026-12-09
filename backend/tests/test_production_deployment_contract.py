@@ -884,13 +884,41 @@ def test_monitoring_bind_permissions_are_checked_before_database_mutation() -> N
     helper = text.split("assert_monitoring_bind_files_readable() {", maxsplit=1)[1].split(
         "configure_production_compose_topology() {", maxsplit=1
     )[0]
-    assert "--entrypoint /bin/promtool prometheus" in helper
+    assert "--entrypoint /bin/promtool" in helper
     assert "check config /etc/prometheus/prometheus.yml" in helper
     main_sequence = _main_deploy_sequence(text)
     permission_index = main_sequence.index("assert_monitoring_bind_files_readable")
     backup_index = main_sequence.index("backup_database")
     migration_index = main_sequence.index("migrate_database")
     assert permission_index < backup_index < migration_index
+
+
+def test_monitoring_preflight_does_not_allocate_static_ip() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    helper = text.split("assert_monitoring_bind_files_readable() {", maxsplit=1)[1].split(
+        "configure_production_compose_topology() {", maxsplit=1
+    )[0]
+    # Plain `docker run`, never `docker compose run`: the Compose path
+    # honours the Prometheus service's static IP (172.20.0.10) and collides
+    # with the live container on upgrade deploys — dispatch run 48305649639
+    # failed with "Address already in use" before any image load or backup.
+    assert "docker run --rm" in helper
+    assert "docker compose run" not in helper
+    assert "--network none" in helper
+    assert "--user 65534:65534" in helper
+    assert "prometheus.yml:/etc/prometheus/prometheus.yml:ro" in helper
+    assert "alerts.yml:/etc/prometheus/alerts.yml:ro" in helper
+    assert "check config /etc/prometheus/prometheus.yml" in helper
+    # The pinned image digest must match docker-compose.yml.
+    match = re.search(r"prom/prometheus@(sha256:[0-9a-f]{64})", helper)
+    assert match is not None
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert f"prom/prometheus@{match.group(1)}" in compose
+    # The caller surfaces the validation output instead of the misleading
+    # "not readable" message.
+    assert "not readable" not in text
+    assert "Prometheus configuration validation failed" in text
+    assert "MONITORING_VALIDATION_OUTPUT" in text
 
 
 def test_schema_rollback_restore_runs_as_backend_service_owner() -> None:
