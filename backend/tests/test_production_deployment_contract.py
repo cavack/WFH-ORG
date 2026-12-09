@@ -1208,3 +1208,30 @@ def test_successful_deploy_promotes_immutable_image_override_for_systemd_restart
     assert 'IMAGE_OVERRIDE="${WFH_PRODUCTION_IMAGE_OVERRIDE:-/srv/waterfallhunter/runtime/production-images.override.yml}"' in wrapper
     assert 'if [[ -f "$IMAGE_OVERRIDE" ]]; then' in wrapper
     assert 'compose_args+=(-f "$IMAGE_OVERRIDE")' in wrapper
+
+
+def test_monitoring_services_keep_image_default_config_flags() -> None:
+    """Compose `command:` replaces the image CMD, so the monitoring services
+    must repeat the image default --config.file/--storage flags and only ADD
+    the --web.external-url flag. The PR #60 parameterization dropped them,
+    and prometheus/alertmanager then crash-looped on a missing relative
+    config path during the 2026-12-09 deploy of 2f574bbe
+    ("monitoring containers did not become healthy")."""
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+
+    prometheus_command = services["prometheus"]["command"]
+    assert isinstance(prometheus_command, list)
+    assert "--config.file=/etc/prometheus/prometheus.yml" in prometheus_command
+    assert "--storage.tsdb.path=/prometheus" in prometheus_command
+    assert any(
+        flag.startswith("--web.external-url=") for flag in prometheus_command
+    )
+
+    alertmanager_command = services["alertmanager"]["command"]
+    assert isinstance(alertmanager_command, list)
+    assert "--config.file=/etc/alertmanager/alertmanager.yml" in alertmanager_command
+    assert "--storage.path=/alertmanager" in alertmanager_command
+    assert any(
+        flag.startswith("--web.external-url=") for flag in alertmanager_command
+    )
