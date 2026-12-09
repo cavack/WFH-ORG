@@ -1465,3 +1465,92 @@ def test_compatible_market_sources_falls_back_to_rest_when_realtime_ticker_missi
     sources, ticker_calls = _collect_sources_with_realtime_ticker(None)
     assert [source["exchange"] for source in sources] == ["binance"]
     assert ticker_calls == 1
+
+
+def _confirmation_probe_gateway(exchanges):
+    gateway = MultiExchangeGateway()
+    gateway.priority_chain = list(exchanges)
+    gateway._markets_loaded = {name: True for name in exchanges}
+
+    async def get_exchange(name):
+        return exchanges[name]
+
+    gateway._get_exchange = get_exchange
+    return gateway
+
+
+class _KlineExchange:
+    """Fake venue with a mapped perp, a compatible ticker, and a scripted kline probe."""
+
+    def __init__(self, *, klines="ok"):
+        self.markets = {
+            "TEST/USDT:USDT": {
+                "active": True,
+                "linear": True,
+                "settle": "USDT",
+                "swap": True,
+            },
+        }
+        self.klines = klines
+        self.probe_calls = 0
+
+    async def fetch_ticker(self, symbol):
+        return {"last": 10.0}
+
+    async def fetch_ohlcv(self, symbol, timeframe, limit):
+        self.probe_calls += 1
+        assert timeframe == "15m"
+        assert limit == 1
+        if self.klines == "raise":
+            raise Exception("BadSymbol: Invalid Trading Pair")
+        if self.klines == "empty":
+            return []
+        return [[1_700_000_000_000, 10.0, 10.5, 9.5, 9.8, 100.0]]
+
+
+def test_confirmation_exchange_falls_through_when_klines_raise():
+    lbank = _KlineExchange(klines="raise")
+    binance = _KlineExchange(klines="ok")
+    bybit = _KlineExchange(klines="ok")
+    gateway = _confirmation_probe_gateway(
+        {"lbank": lbank, "binance": binance, "bybit": bybit}
+    )
+
+    exchange, mapped = asyncio.run(
+        gateway.get_confirmation_exchange(
+            "TEST/USDT:USDT", "bybit", reference_price=10.0
+        )
+    )
+
+    assert exchange is binance
+    assert mapped == "TEST/USDT:USDT"
+    assert lbank.probe_calls == 1
+    assert binance.probe_calls == 1
+    assert bybit.probe_calls == 0
+
+
+def test_confirmation_exchange_skips_venue_returning_no_klines():
+    lbank = _KlineExchange(klines="empty")
+    binance = _KlineExchange(klines="ok")
+    gateway = _confirmation_probe_gateway({"lbank": lbank, "binance": binance})
+
+    exchange, mapped = asyncio.run(
+        gateway.get_confirmation_exchange(
+            "TEST/USDT:USDT", "bybit", reference_price=10.0
+        )
+    )
+
+    assert exchange is binance
+    assert mapped == "TEST/USDT:USDT"
+
+
+def test_confirmation_exchange_returns_none_when_no_venue_serves_klines():
+    gateway = _confirmation_probe_gateway(
+        {"lbank": _KlineExchange(klines="raise")}
+    )
+
+    assert asyncio.run(
+        gateway.get_confirmation_exchange(
+            "TEST/USDT:USDT", "binance", reference_price=10.0
+        )
+    ) == (None, None)

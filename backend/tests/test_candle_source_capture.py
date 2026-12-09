@@ -132,3 +132,126 @@ def test_hype_context_probe_fetches_only_closed_4h_series():
     assert exchange.fetch_count == {"4h": 1}
     assert set(result["source_capture"]["primary_closed_ohlcv"]) == {"4h"}
     assert result["source_capture"]["raw_ohlcv_captured"] is False
+
+
+def test_confirmation_ohlcv_failure_is_logged_not_silent(caplog):
+    import logging
+
+    class FailingConfirmationExchange:
+        id = "lbank"
+
+        async def fetch_ohlcv(self, symbol, timeframe, limit):
+            raise Exception("BadSymbol: Invalid Trading Pair")
+
+    analyzer = MultiTimeframeAnalyzer()
+    with (
+        patch("waterfallhunter.core.candle_analyzer.time.time", return_value=NOW_SECONDS),
+        caplog.at_level(logging.WARNING, logger="WaterfallHunter.CandleAnalyzer"),
+    ):
+        result = asyncio.run(
+            analyzer.analyze_candles(
+                PrimaryExchange(),
+                "TEST/USDT:USDT",
+                FailingConfirmationExchange(),
+                "TEST/USDT:USDT",
+            )
+        )
+
+    capture = result["source_capture"]
+    assert capture["raw_ohlcv_captured"] is True
+    assert capture["confirmation_ohlcv_captured"] is False
+    assert capture["confirmation_closed_ohlcv_15m"] is None
+    assert "Confirmation 15m OHLCV unavailable from lbank" in caplog.text
+    assert "BadSymbol" in caplog.text
+
+
+def test_hype_context_source_capture_does_not_assert_failed_confirmation():
+    analyzer = MultiTimeframeAnalyzer()
+    exchange = CountingExchange("hype-only")
+    with patch("waterfallhunter.core.candle_analyzer.time.time", return_value=NOW_SECONDS):
+        result = asyncio.run(analyzer.analyze_hype_context(exchange, "TEST/USDT:USDT"))
+
+    assert result["valid"] is True
+    # The prefilter path never attempts a confirmation fetch, so it must
+    # not assert a failed capture: the key is absent, not False.
+    assert "confirmation_ohlcv_captured" not in result["source_capture"]
+    assert result["source_capture"]["raw_ohlcv_captured"] is False
+
+
+def test_failing_lbank_confirmation_falls_through_to_working_venue():
+    from waterfallhunter.core.multi_exchange import MultiExchangeGateway
+
+    class LbankLikeExchange:
+        id = "lbank"
+        markets = {
+            "TEST/USDT:USDT": {
+                "active": True,
+                "linear": True,
+                "settle": "USDT",
+                "swap": True,
+            },
+        }
+
+        async def fetch_ticker(self, symbol):
+            return {"last": 10.0}
+
+        async def fetch_ohlcv(self, symbol, timeframe, limit):
+            raise Exception("BadSymbol: Invalid Trading Pair")
+
+    class KlineCapableExchange:
+        id = "binance"
+        markets = {
+            "TEST/USDT:USDT": {
+                "active": True,
+                "linear": True,
+                "settle": "USDT",
+                "swap": True,
+            },
+        }
+
+        async def fetch_ticker(self, symbol):
+            return {"last": 10.0}
+
+        async def fetch_ohlcv(self, symbol, timeframe, limit):
+            if limit == 1:
+                return [[int(NOW_SECONDS * 1000) - 900_000, 10.0, 10.5, 9.5, 9.8, 100.0]]
+            gap = MultiTimeframeAnalyzer.timeframe_ms[timeframe]
+            now_ms = int(NOW_SECONDS * 1000)
+            rows = [
+                [now_ms - (120 - index) * gap, 10.0, 10.5, 9.5, 9.9 - index * 0.001, 100.0]
+                for index in range(120)
+            ]
+            rows[-2][2] = 10.4
+            rows[-1][2] = 10.3
+            return rows
+
+    exchanges = {"lbank": LbankLikeExchange(), "binance": KlineCapableExchange()}
+    gateway = MultiExchangeGateway()
+    gateway.priority_chain = ["lbank", "binance"]
+    gateway._markets_loaded = {"lbank": True, "binance": True}
+
+    async def get_exchange(name):
+        return exchanges[name]
+
+    gateway._get_exchange = get_exchange
+
+    exchange, mapped = asyncio.run(
+        gateway.get_confirmation_exchange(
+            "TEST/USDT:USDT", "bybit", reference_price=10.0
+        )
+    )
+    assert getattr(exchange, "id", None) == "binance"
+    assert mapped == "TEST/USDT:USDT"
+
+    analyzer = MultiTimeframeAnalyzer()
+    with patch("waterfallhunter.core.candle_analyzer.time.time", return_value=NOW_SECONDS):
+        result = asyncio.run(
+            analyzer.analyze_candles(
+                PrimaryExchange(), "TEST/USDT:USDT", exchange, mapped
+            )
+        )
+
+    capture = result["source_capture"]
+    assert capture["confirmation_ohlcv_captured"] is True
+    assert len(capture["confirmation_closed_ohlcv_15m"]) == 120
+    assert result["cross_exchange_confirmed"] is True

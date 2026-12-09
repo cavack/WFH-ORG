@@ -1,10 +1,13 @@
 import asyncio
 import copy
+import logging
 import time
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
 from waterfallhunter.core.channel_strategy import channel_stages
+
+logger = logging.getLogger("WaterfallHunter.CandleAnalyzer")
 
 
 class MultiTimeframeAnalyzer:
@@ -560,7 +563,12 @@ class MultiTimeframeAnalyzer:
             "source_capture": {
                 "primary_closed_ohlcv": {"4h": candles},
                 "raw_ohlcv_captured": False,
-                "confirmation_ohlcv_captured": False,
+                # No confirmation_ohlcv_captured key here: this path loads
+                # only the primary 4h series and never attempts a
+                # confirmation fetch, so it must not assert a failed
+                # capture. Prefilter snapshots report "not attempted",
+                # not "attempted and failed"; the full validator path
+                # (analyze_candles) is what captures confirmation OHLCV.
             },
         }
 
@@ -597,7 +605,18 @@ class MultiTimeframeAnalyzer:
                     "15m",
                     now_ms=observed_now_ms,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Confirmation 15m OHLCV unavailable from %s for %s: %s: %s",
+                    getattr(
+                        confirmation_exchange,
+                        "id",
+                        type(confirmation_exchange).__name__,
+                    ),
+                    confirmation_symbol,
+                    type(exc).__name__,
+                    exc,
+                )
                 confirmation_ohlcv = None
 
         return self.evaluate_closed_sources(source_ohlcv, confirmation_ohlcv)

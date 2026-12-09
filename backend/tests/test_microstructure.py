@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 
 import pytest
@@ -650,3 +651,199 @@ def test_preloaded_trades_expiring_during_snapshot_collection_are_refreshed() ->
 
     assert exchange.trade_calls == 1
     assert result.get("reason") != "insufficient fresh trades"
+
+
+def test_lbank_rest_trades_are_never_attempted():
+    class LbankLikeExchange:
+        id = "lbank"
+
+        def __init__(self):
+            self.trade_calls = 0
+            self.book_calls = 0
+
+        async def fetch_order_book(self, symbol, limit):
+            self.book_calls += 1
+            return {
+                "timestamp": int(time.time() * 1000),
+                "bids": [[10.0, 100.0]],
+                "asks": [[10.1, 100.0]],
+            }
+
+        async def fetch_trades(self, symbol, limit):
+            self.trade_calls += 1
+            raise AssertionError("CCXT fetch_trades must never be called for LBank swaps")
+
+    exchange = LbankLikeExchange()
+    first = {
+        "timestamp": int(time.time() * 1000),
+        "bids": [[10.0, 100.0]],
+        "asks": [[10.1, 100.0]],
+    }
+    result = asyncio.run(
+        MicrostructureAnalyzer().analyze(
+            exchange,
+            "TEST/USDT:USDT",
+            first,
+            {"limits": {}, "contractSize": 1},
+        )
+    )
+
+    assert result == {"approved": False, "reason": "missing live orderbook snapshots or trades"}
+    # The reason must keep triggering the validator's source fallback.
+    assert result["reason"].startswith("missing ")
+    assert exchange.trade_calls == 0
+    assert exchange.book_calls == 0
+
+
+def test_lbank_rest_trade_fetch_raises_without_ws_fallback():
+    class LbankLikeExchange:
+        id = "lbank"
+
+    with pytest.raises(ValueError, match="WS-preloaded trades only"):
+        asyncio.run(
+            MicrostructureAnalyzer()._fetch_trades_with_receipt_freshness(
+                LbankLikeExchange(), "TEST/USDT:USDT"
+            )
+        )
+
+
+def test_lbank_packet_is_served_from_ws_preloaded_trades():
+    now = time.time()
+    snapshots = _fresh_preloaded_snapshots(now)
+    trades = _fresh_preloaded_trades(now)
+
+    class LbankWsExchange:
+        id = "lbank"
+
+        async def fetch_order_book(self, symbol, limit):
+            raise AssertionError("REST orderbook must not be called")
+
+        async def fetch_trades(self, symbol, limit):
+            raise AssertionError("REST trades must not be called")
+
+    result = asyncio.run(
+        MicrostructureAnalyzer(snapshot_delay_seconds=0.25).analyze(
+            LbankWsExchange(),
+            "TEST/USDT:USDT",
+            snapshots[-1],
+            {
+                "limits": {"amount": {"min": 0.01}, "cost": {"min": 1.0}},
+                "contractSize": 1.0,
+            },
+            preloaded_snapshots=snapshots,
+            preloaded_trades=trades,
+        )
+    )
+
+    assert result["source_capture"]["raw_trades_captured"] is True
+    assert result["source_capture"]["orderbook_snapshots_captured"] is True
+
+
+def test_non_lbank_venue_serves_microstructure_packet():
+    class BinanceLikeExchange:
+        id = "binance"
+
+        async def fetch_order_book(self, symbol, limit):
+            now = int(time.time() * 1000)
+            return {"timestamp": now, "bids": [[10.0, 100.0]], "asks": [[10.1, 100.0]]}
+
+        async def fetch_trades(self, symbol, limit):
+            now = int(time.time() * 1000)
+            return [{"timestamp": now, "side": "sell", "price": 10.0, "amount": 1.0} for _ in range(20)]
+
+    now = int(time.time() * 1000)
+    first = {"timestamp": now, "bids": [[10.0, 100.0]], "asks": [[10.1, 100.0]]}
+    result = asyncio.run(
+        MicrostructureAnalyzer().analyze(
+            BinanceLikeExchange(),
+            "TEST/USDT:USDT",
+            first,
+            {"limits": {"amount": {"min": 0.01}, "cost": {"min": 1.0}}, "contractSize": 1},
+        )
+    )
+
+    assert result["source_capture"]["raw_trades_captured"] is True
+    assert result["source_capture"]["orderbook_snapshots_captured"] is True
+
+
+def test_evidence_collection_failure_is_logged(caplog):
+    class FailingTradesExchange:
+        async def fetch_order_book(self, symbol, limit):
+            return {
+                "timestamp": int(time.time() * 1000),
+                "bids": [[10.0, 100.0]],
+                "asks": [[10.1, 100.0]],
+            }
+
+        async def fetch_trades(self, symbol, limit):
+            raise RuntimeError("boom")
+
+    exchange = FailingTradesExchange()
+    first = {
+        "timestamp": int(time.time() * 1000),
+        "bids": [[10.0, 100.0]],
+        "asks": [[10.1, 100.0]],
+    }
+    with caplog.at_level(logging.WARNING, logger="WaterfallHunter.Microstructure"):
+        _, _, reason = asyncio.run(
+            MicrostructureAnalyzer(snapshot_delay_seconds=0.0)._collect_evidence(
+                exchange, "TEST/USDT:USDT", first, None, None
+            )
+        )
+
+    assert reason == "missing live orderbook snapshots or trades"
+    assert "Microstructure evidence collection failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_loop_first_orderbook_survives_slow_trade_fetch_without_refetch():
+    now = time.time()
+    first = {
+        "timestamp": int((now - 4.0) * 1000),
+        "_received_at": now - 4.0,
+        "bids": [[10.0, 100.0]],
+        "asks": [[10.01, 100.0]],
+    }
+
+    class SlowTradesExchange:
+        id = "binance"
+
+        def __init__(self):
+            self.book_calls = 0
+
+        async def fetch_order_book(self, symbol, limit):
+            self.book_calls += 1
+            observed = int(time.time() * 1000)
+            return {
+                "timestamp": observed,
+                "bids": [[10.0, 100.0]],
+                "asks": [[10.01, 100.0]],
+            }
+
+        async def fetch_trades(self, symbol, limit):
+            await asyncio.sleep(2.0)
+            observed = int(time.time() * 1000)
+            return [
+                {"timestamp": observed, "side": "sell", "price": 10.0, "amount": 1.0}
+                for _ in range(20)
+            ]
+
+    exchange = SlowTradesExchange()
+    result = asyncio.run(
+        MicrostructureAnalyzer(snapshot_delay_seconds=0.0).analyze(
+            exchange,
+            "TEST/USDT:USDT",
+            first,
+            {
+                "limits": {"amount": {"min": 0.01}, "cost": {"min": 1.0}},
+                "contractSize": 1.0,
+            },
+        )
+    )
+
+    # The loop's first book was fresh at receipt (4s old); the 2s trades
+    # fetch must not age it out, and no repair refetch may happen.
+    assert exchange.book_calls == 2
+    assert result["approved"] is True
+    assert result["source_capture"]["raw_trades_captured"] is True
+    assert result["source_capture"]["orderbook_snapshots_captured"] is True

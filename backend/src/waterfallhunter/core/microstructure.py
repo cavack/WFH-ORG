@@ -1,7 +1,25 @@
 import asyncio
 import copy
+import logging
 import time
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("WaterfallHunter.Microstructure")
+
+
+# CCXT's LBank client has no swap/futures trades endpoint: fetch_trades
+# only calls spotPublicGetTrades, which rejects every swap market id with
+# BadSymbol ("Invalid Trading Pair", verified 2026-12-09). A REST trades
+# fetch for an LBank swap can therefore never succeed. LBank
+# microstructure is served from WS-preloaded trades only; without usable
+# preloaded trades the venue is skipped immediately so the waterfall falls
+# through to the next venue instead of burning a doomed fetch. The 60s /
+# >=20-trade freshness rule itself is unchanged.
+EXCHANGES_WITHOUT_SWAP_TRADES = frozenset({"lbank"})
+
+
+def _exchange_has_no_swap_trades(exchange: Any) -> bool:
+    return getattr(exchange, "id", None) in EXCHANGES_WITHOUT_SWAP_TRADES
 
 
 class MicrostructureAnalyzer:
@@ -38,23 +56,34 @@ class MicrostructureAnalyzer:
     def _snapshot_is_usable(self, snapshot: Any, *, now: float) -> bool:
         if not isinstance(snapshot, dict) or not snapshot.get("bids") or not snapshot.get("asks"):
             return False
-        received_at = snapshot.get("_received_at")
-        if (
-            isinstance(received_at, bool)
-            or not isinstance(received_at, (int, float))
-            or float(received_at) > now
-            or now - float(received_at) > self.snapshot_ttl_seconds
-        ):
-            return False
         timestamp = snapshot.get("timestamp")
-        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
-            return True
-        now_ms = int(now * 1000)
-        timestamp_ms = int(timestamp)
-        return bool(
-            0 < timestamp_ms <= now_ms
-            and now_ms - timestamp_ms <= int(self.snapshot_ttl_seconds * 1000)
-        )
+        # A future-dated (or non-positive) exchange timestamp is never
+        # fresh, whichever clock judges the snapshot's age.
+        if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
+            now_ms = int(now * 1000)
+            timestamp_ms = int(timestamp)
+            if timestamp_ms <= 0 or timestamp_ms > now_ms:
+                return False
+        received_at = snapshot.get("_received_at")
+        if isinstance(received_at, (int, float)) and not isinstance(received_at, bool):
+            # Age is judged by our receipt stamp when one exists. The
+            # loop's first orderbook is re-stamped when evidence
+            # collection starts, so a slow trades fetch cannot age it
+            # out of its 5s budget (the exchange timestamp is only a
+            # future-dated sanity guard here, not a second age clock).
+            return bool(
+                float(received_at) <= now
+                and now - float(received_at) <= self.snapshot_ttl_seconds
+            )
+        if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
+            # No receipt stamp: the exchange timestamp is the only clock.
+            now_ms = int(now * 1000)
+            timestamp_ms = int(timestamp)
+            return bool(
+                0 < timestamp_ms <= now_ms
+                and now_ms - timestamp_ms <= int(self.snapshot_ttl_seconds * 1000)
+            )
+        return False
 
     def _fresh_trades(self, trades: Any, *, now: float) -> list[Dict[str, Any]]:
         if not isinstance(trades, list):
@@ -109,11 +138,29 @@ class MicrostructureAnalyzer:
         symbol: str,
         *,
         initial: Dict[str, Any] | None = None,
+        restamp_initial: bool = False,
     ) -> list[Dict[str, Any]]:
         snapshots: list[Dict[str, Any]] = []
         if initial is not None:
             first = copy.deepcopy(initial)
-            first.setdefault("_received_at", time.time())
+            if restamp_initial:
+                # The loop's first orderbook was fresh when evidence
+                # collection started; re-stamp its receipt time here so
+                # the 5s freshness budget runs from collection start
+                # instead of from the loop's fetch (which predates the
+                # trades fetch). A book that was already stale at
+                # receipt is never re-stamped — it stays stale.
+                first["_received_at"] = time.time()
+            elif not (
+                isinstance(first.get("timestamp"), (int, float))
+                and not isinstance(first.get("timestamp"), bool)
+            ) and not (
+                isinstance(first.get("_received_at"), (int, float))
+                and not isinstance(first.get("_received_at"), bool)
+            ):
+                # No clock at all: stamp receipt at collection start
+                # (previous behaviour for unstamped books).
+                first["_received_at"] = time.time()
             snapshots.append(first)
         while len(snapshots) < 3:
             if snapshots:
@@ -134,6 +181,12 @@ class MicrostructureAnalyzer:
     async def _fetch_trades_with_receipt_freshness(
         self, exchange: Any, symbol: str
     ) -> tuple[list[Dict[str, Any]], bool]:
+        if _exchange_has_no_swap_trades(exchange):
+            raise ValueError(
+                "lbank has no CCXT swap trades endpoint "
+                "(fetch_trades always raises BadSymbol); "
+                "WS-preloaded trades only"
+            )
         trades = await exchange.fetch_trades(symbol, limit=100)
         return trades, self._preloaded_trades_are_usable(trades, now=time.time())
 
@@ -214,13 +267,27 @@ class MicrostructureAnalyzer:
 
         snapshots = copy.deepcopy(preloaded_snapshots) if snapshots_preloaded else None
         trades = copy.deepcopy(preloaded_trades) if trades_preloaded else None
+        # Judge the loop's first orderbook by its ORIGINAL stamps: a
+        # receipt stamp must never be invented here, or a book that was
+        # already stale at receipt would be laundered fresh. A book with
+        # neither stamp keeps the previous behaviour (it is stamped when
+        # the series is built, below).
         initial_for_validation = copy.deepcopy(first)
-        initial_for_validation.setdefault("_received_at", preload_now)
-        allow_snapshot_refresh = bool(
-            snapshots_preloaded
-            or self._snapshot_validation_reason(
+        first_fresh_at_receipt = (
+            self._snapshot_validation_reason(
                 [initial_for_validation], now=preload_now
-            ) is None
+            )
+            is None
+        )
+        has_timestamp = isinstance(first.get("timestamp"), (int, float)) and not isinstance(
+            first.get("timestamp"), bool
+        )
+        has_receipt = isinstance(first.get("_received_at"), (int, float)) and not isinstance(
+            first.get("_received_at"), bool
+        )
+        restamp_first = first_fresh_at_receipt or (not has_timestamp and not has_receipt)
+        allow_snapshot_refresh = bool(
+            snapshots_preloaded or first_fresh_at_receipt
         )
         trades_task = (
             None
@@ -231,7 +298,7 @@ class MicrostructureAnalyzer:
         try:
             if snapshots is None:
                 snapshots = await self._fetch_orderbook_snapshot_series(
-                    exchange, symbol, initial=first
+                    exchange, symbol, initial=first, restamp_initial=restamp_first
                 )
             if trades_task is not None:
                 trades, allow_trade_refresh = await trades_task
@@ -247,8 +314,15 @@ class MicrostructureAnalyzer:
         except asyncio.CancelledError:
             await self._settle_fetch_task(trades_task)
             raise
-        except Exception:
+        except Exception as exc:
             await self._settle_fetch_task(trades_task)
+            logger.warning(
+                "Microstructure evidence collection failed for %s %s: %s: %s",
+                getattr(exchange, "id", "unknown"),
+                symbol,
+                type(exc).__name__,
+                exc,
+            )
             return None, None, "missing live orderbook snapshots or trades"
 
     def _snapshot_validation_reason(
@@ -264,18 +338,27 @@ class MicrostructureAnalyzer:
         for snapshot in snapshots:
             timestamp = snapshot.get("timestamp")
             received_at = snapshot.get("_received_at")
+            # A future-dated (or non-positive) exchange timestamp is never
+            # fresh, whichever clock judges the snapshot's age.
             if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
                 timestamp_ms = int(timestamp)
-                if timestamp_ms <= 0 or timestamp_ms > now_ms or now_ms - timestamp_ms > ttl_ms:
+                if timestamp_ms <= 0 or timestamp_ms > now_ms:
+                    return "stale orderbook snapshot"
+            # Age is judged by our receipt stamp when one exists. The
+            # loop's first orderbook is re-stamped when evidence
+            # collection starts, so a slow trades fetch cannot age it out
+            # of its 5s budget. The exchange timestamp is the fallback
+            # clock only for books that never passed through our receipt
+            # stamping.
+            if isinstance(received_at, (int, float)) and not isinstance(received_at, bool):
+                if float(received_at) > now or now - float(received_at) > self.snapshot_ttl_seconds:
                     return "stale orderbook snapshot"
                 continue
-            if (
-                isinstance(received_at, bool)
-                or not isinstance(received_at, (int, float))
-                or float(received_at) > now
-                or now - float(received_at) > self.snapshot_ttl_seconds
-            ):
-                return "orderbook receipt timestamp unavailable"
+            if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
+                if now_ms - int(timestamp) > ttl_ms:
+                    return "stale orderbook snapshot"
+                continue
+            return "orderbook receipt timestamp unavailable"
         return None
 
     def _orderbook_geometry(
@@ -561,6 +644,20 @@ class MicrostructureAnalyzer:
         contract_size = self._contract_size(market)
         if contract_size is None:
             return {"approved": False, "reason": "invalid exchange filters: contract size unavailable"}
+        if _exchange_has_no_swap_trades(exchange) and not self._preloaded_trades_are_usable(
+            preloaded_trades, now=time.time()
+        ):
+            # CCXT fetch_trades can never serve this venue's swaps
+            # (spot-only endpoint, always BadSymbol). Skip the doomed
+            # REST fetch entirely and fall through to the next venue;
+            # usable WS-preloaded trades still take the normal path.
+            logger.warning(
+                "Skipping REST microstructure for %s %s: no CCXT swap trades "
+                "endpoint; WS-preloaded trades only",
+                getattr(exchange, "id", "unknown"),
+                symbol,
+            )
+            return {"approved": False, "reason": "missing live orderbook snapshots or trades"}
 
         snapshots, trades, error = await self._collect_evidence(
             exchange,
