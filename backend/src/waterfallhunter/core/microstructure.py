@@ -67,10 +67,11 @@ class MicrostructureAnalyzer:
         received_at = snapshot.get("_received_at")
         if isinstance(received_at, (int, float)) and not isinstance(received_at, bool):
             # Age is judged by our receipt stamp when one exists. The
-            # loop's first orderbook is re-stamped when evidence
-            # collection starts, so a slow trades fetch cannot age it
-            # out of its 5s budget (the exchange timestamp is only a
-            # future-dated sanity guard here, not a second age clock).
+            # first orderbook keeps its ORIGINAL receipt stamp throughout
+            # evidence collection: re-stamping it at collection start
+            # would launder a book that was already near its TTL.
+            # (The exchange timestamp is only a future-dated sanity guard
+            # here, not a second age clock.)
             return bool(
                 float(received_at) <= now
                 and now - float(received_at) <= self.snapshot_ttl_seconds
@@ -107,7 +108,22 @@ class MicrostructureAnalyzer:
             return False
         if not all(self._snapshot_is_usable(snapshot, now=now) for snapshot in snapshots):
             return False
-        received = [float(snapshot["_received_at"]) for snapshot in snapshots]
+        # The span check needs a receipt clock per snapshot. A snapshot
+        # with no _received_at is still usable by its exchange timestamp
+        # (the fallback clock in _snapshot_is_usable), so the span falls
+        # back to that timestamp instead of indexing the missing stamp —
+        # indexing it used to raise KeyError before
+        # _collect_evidence's handler. A snapshot with no clock at all
+        # contributes 0.0, which can never prove the required span.
+        received: list[float] = []
+        for snapshot in snapshots:
+            stamp = snapshot.get("_received_at")
+            if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+                stamp = snapshot.get("timestamp")
+                if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+                    return False
+                stamp = float(stamp) / 1000.0
+            received.append(float(stamp))
         return received[-1] - received[0] >= 2.0 * self.snapshot_delay_seconds
 
     def _preloaded_trades_are_usable(self, trades: Any, *, now: float) -> bool:
@@ -138,20 +154,11 @@ class MicrostructureAnalyzer:
         symbol: str,
         *,
         initial: Dict[str, Any] | None = None,
-        restamp_initial: bool = False,
     ) -> list[Dict[str, Any]]:
         snapshots: list[Dict[str, Any]] = []
         if initial is not None:
             first = copy.deepcopy(initial)
-            if restamp_initial:
-                # The loop's first orderbook was fresh when evidence
-                # collection started; re-stamp its receipt time here so
-                # the 5s freshness budget runs from collection start
-                # instead of from the loop's fetch (which predates the
-                # trades fetch). A book that was already stale at
-                # receipt is never re-stamped — it stays stale.
-                first["_received_at"] = time.time()
-            elif not (
+            if not (
                 isinstance(first.get("timestamp"), (int, float))
                 and not isinstance(first.get("timestamp"), bool)
             ) and not (
@@ -159,7 +166,9 @@ class MicrostructureAnalyzer:
                 and not isinstance(first.get("_received_at"), bool)
             ):
                 # No clock at all: stamp receipt at collection start
-                # (previous behaviour for unstamped books).
+                # (previous behaviour for unstamped books). A book that
+                # carries any stamp keeps its original receipt time —
+                # re-stamping it would launder a near-TTL book fresh.
                 first["_received_at"] = time.time()
             snapshots.append(first)
         while len(snapshots) < 3:
@@ -268,10 +277,10 @@ class MicrostructureAnalyzer:
         snapshots = copy.deepcopy(preloaded_snapshots) if snapshots_preloaded else None
         trades = copy.deepcopy(preloaded_trades) if trades_preloaded else None
         # Judge the loop's first orderbook by its ORIGINAL stamps: a
-        # receipt stamp must never be invented here, or a book that was
-        # already stale at receipt would be laundered fresh. A book with
-        # neither stamp keeps the previous behaviour (it is stamped when
-        # the series is built, below).
+        # receipt stamp must never be invented here, and a book that was
+        # already near its TTL must never be re-stamped fresh — if it
+        # ages out during the trades fetch, _refresh_expired_evidence
+        # discards it and fetches a fresh series instead.
         initial_for_validation = copy.deepcopy(first)
         first_fresh_at_receipt = (
             self._snapshot_validation_reason(
@@ -279,13 +288,6 @@ class MicrostructureAnalyzer:
             )
             is None
         )
-        has_timestamp = isinstance(first.get("timestamp"), (int, float)) and not isinstance(
-            first.get("timestamp"), bool
-        )
-        has_receipt = isinstance(first.get("_received_at"), (int, float)) and not isinstance(
-            first.get("_received_at"), bool
-        )
-        restamp_first = first_fresh_at_receipt or (not has_timestamp and not has_receipt)
         allow_snapshot_refresh = bool(
             snapshots_preloaded or first_fresh_at_receipt
         )
@@ -298,7 +300,7 @@ class MicrostructureAnalyzer:
         try:
             if snapshots is None:
                 snapshots = await self._fetch_orderbook_snapshot_series(
-                    exchange, symbol, initial=first, restamp_initial=restamp_first
+                    exchange, symbol, initial=first
                 )
             if trades_task is not None:
                 trades, allow_trade_refresh = await trades_task
@@ -345,11 +347,11 @@ class MicrostructureAnalyzer:
                 if timestamp_ms <= 0 or timestamp_ms > now_ms:
                     return "stale orderbook snapshot"
             # Age is judged by our receipt stamp when one exists. The
-            # loop's first orderbook is re-stamped when evidence
-            # collection starts, so a slow trades fetch cannot age it out
-            # of its 5s budget. The exchange timestamp is the fallback
-            # clock only for books that never passed through our receipt
-            # stamping.
+            # loop's first orderbook keeps its ORIGINAL receipt stamp
+            # throughout evidence collection — re-stamping it would
+            # launder a book that was already near its TTL. The exchange
+            # timestamp is the fallback clock only for books that never
+            # passed through our receipt stamping.
             if isinstance(received_at, (int, float)) and not isinstance(received_at, bool):
                 if float(received_at) > now or now - float(received_at) > self.snapshot_ttl_seconds:
                     return "stale orderbook snapshot"
@@ -383,10 +385,20 @@ class MicrostructureAnalyzer:
             abs(self._depth(item["bids"], contract_size) - initial_bid_depth)
             for item in snapshots[1:]
         ) / max(bid_depth, 1.0)
+        # observed_at is the receipt stamp of the last snapshot; a
+        # timestamp-only snapshot (e.g. a WS-preloaded book that never
+        # passed through our receipt stamping) falls back to its
+        # exchange timestamp instead of raising KeyError here.
+        last = snapshots[-1]
+        last_received = last.get("_received_at")
+        if isinstance(last_received, (int, float)) and not isinstance(last_received, bool):
+            observed_at = float(last_received)
+        else:
+            observed_at = float(last["timestamp"]) / 1000.0
         return {
             "bids": bids,
             "asks": asks,
-            "observed_at": float(snapshots[-1]["_received_at"]),
+            "observed_at": observed_at,
             "best_bid": best_bid,
             "best_ask": best_ask,
             "sell_vwap": sell_vwap,
