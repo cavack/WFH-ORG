@@ -78,6 +78,15 @@ def test_nginx_template_protects_every_https_location_with_basic_auth() -> None:
     assert "listen 9090;" not in text
     assert "listen 9093;" not in text
     assert "$server_port$request_uri" not in text
+    # Grafana Live needs the WebSocket upgrade headers on the Grafana
+    # location only.
+    assert text.count("proxy_set_header Upgrade $http_upgrade;") == 1
+    assert text.count('proxy_set_header Connection "upgrade";') == 1
+    grafana_block = text.split(
+        "listen 103.75.197.116:3001 ssl;", maxsplit=1
+    )[1].split("server {", maxsplit=1)[0]
+    assert "proxy_set_header Upgrade $http_upgrade;" in grafana_block
+    assert 'proxy_set_header Connection "upgrade";' in grafana_block
     # Reachable by server IP; the lost domain stays only as a fallback name.
     assert "server_name waterfall.booksreadlive.online 103.75.197.116;" in text
     assert "default_server" not in text
@@ -91,10 +100,14 @@ def test_compose_binds_only_loopback_ports_and_grafana_uses_env_file() -> None:
     assert '"127.0.0.1:3001:3000"' in text
     assert '"127.0.0.1:9090:9090"' in text
     assert '"127.0.0.1:9093:9093"' in text
-    assert '"--web.external-url=https://103.75.197.116:9090/"' in text
-    assert '"--web.external-url=https://103.75.197.116:9093/"' in text
+    assert '"--web.external-url=${WFH_PROMETHEUS_EXTERNAL_URL:-http://127.0.0.1:9090/}"' in text
+    assert '"--web.external-url=${WFH_ALERTMANAGER_EXTERNAL_URL:-http://127.0.0.1:9093/}"' in text
     grafana = text.split("  grafana:", maxsplit=1)[1].split("\n  alertmanager:", maxsplit=1)[0]
-    assert "GF_SERVER_ROOT_URL: https://103.75.197.116:3001/" in grafana
+    # The shared Compose file defaults the observability URLs to the local
+    # endpoints; Production overrides them via the deploy script's exports.
+    # No Production IP may leak into the shared file.
+    assert "103.75.197.116" not in text
+    assert "GF_SERVER_ROOT_URL: ${WFH_GRAFANA_ROOT_URL:-http://127.0.0.1:3001/}" in grafana
     # The Grafana admin login comes from the host env file via env_file.
     # ${...} interpolation must NOT be used for it: plain `docker compose`
     # is invoked without --env-file and there is no project .env, so those

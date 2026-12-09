@@ -149,7 +149,7 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:9090:9090"
-    command: ["--web.external-url=https://103.75.197.116:9090/"]
+    command: ["--web.external-url=${WFH_PROMETHEUS_EXTERNAL_URL:-http://127.0.0.1:9090/}"]
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
@@ -196,7 +196,9 @@ services:
       # plain `docker compose` is invoked without --env-file and there is no
       # project .env, so an interpolated GF_SECURITY_ADMIN_USER would resolve
       # to an empty string and Grafana would fall back to its default login.
-      GF_SERVER_ROOT_URL: https://103.75.197.116:3001/
+      # The root URL defaults to the local endpoint; Production overrides it
+      # via WFH_GRAFANA_ROOT_URL (exported by scripts/deploy_production.sh).
+      GF_SERVER_ROOT_URL: ${WFH_GRAFANA_ROOT_URL:-http://127.0.0.1:3001/}
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
@@ -237,7 +239,7 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:9093:9093"
-    command: ["--web.external-url=https://103.75.197.116:9093/"]
+    command: ["--web.external-url=${WFH_ALERTMANAGER_EXTERNAL_URL:-http://127.0.0.1:9093/}"]
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m

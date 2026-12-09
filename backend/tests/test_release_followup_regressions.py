@@ -166,6 +166,30 @@ def test_deploy_installs_self_signed_cert_and_basic_auth_before_nginx_test() -> 
     assert site.index("install_nginx_tls_and_auth") < site.index("nginx -t")
 
 
+def test_deploy_validates_nginx_edge_prerequisites_before_mutation() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "assert_nginx_edge_prerequisites()" in text
+    helper = text.split("assert_nginx_edge_prerequisites() {", maxsplit=1)[1].split(
+        "}\n", maxsplit=1
+    )[0]
+    assert "/etc/waterfallhunter/.htpasswd-line" in helper
+    assert "missing or empty" in helper
+    sequence = _main_deploy_sequence(text)
+    assert sequence.index("assert_nginx_edge_prerequisites") < sequence.index(
+        "backup_database"
+    )
+    assert sequence.index("assert_nginx_edge_prerequisites") < sequence.index(
+        "docker compose up -d"
+    )
+
+
+def test_deploy_exports_production_observability_urls() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert 'export WFH_GRAFANA_ROOT_URL="https://103.75.197.116:3001/"' in text
+    assert 'export WFH_PROMETHEUS_EXTERNAL_URL="https://103.75.197.116:9090/"' in text
+    assert 'export WFH_ALERTMANAGER_EXTERNAL_URL="https://103.75.197.116:9093/"' in text
+
+
 def test_deploy_activates_canonical_systemd_units_before_final_success_certificate() -> None:
     text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     assert "activate_systemd_units()" in text
