@@ -1,10 +1,16 @@
 import asyncio
 import logging
 import time
+from collections import Counter
 from typing import Any, Dict, List, Set
 
 import ccxt.async_support as ccxt
 
+from waterfallhunter.core.lbank_execution_suitability import (
+    SUITABILITY_MARGINAL,
+    SUITABILITY_POOR,
+    SUITABILITY_SUITABLE,
+)
 from waterfallhunter.core.multi_exchange import (
     is_usdt_linear_perpetual,
 )
@@ -94,9 +100,10 @@ class LBankCatalogScanner:
        A temporary pre-execution filter decides which catalogue contracts enter
        the hunter.
 
-    The current volume floor is transitional. It will later be replaced by the
+    The current volume floor is transitional. It has been replaced by the
     LBank execution-suitability layer using spread, slippage, usable depth and
-    market constraints.
+    market constraints; the volume floor is retained only as the fallback for
+    UNKNOWN / no-provider symbols.
     """
 
     def __init__(
@@ -106,6 +113,7 @@ class LBankCatalogScanner:
         min_volume_usdt: float = 2_000_000.0,
         dex_client=None,
         onchain_client=None,
+        suitability_provider=None,
     ):
         self.max_price = float(
             max_price
@@ -114,6 +122,16 @@ class LBankCatalogScanner:
         self.min_volume_usdt = float(
             min_volume_usdt
         )
+
+        # Callable[[Iterable[str]], dict[str, dict]] | None. When set, the
+        # provider (LBankExecutionCandidateEnricher.for_symbols) supplies one
+        # suitability packet per symbol; the scanner never computes
+        # suitability itself and never sets trade_eligible.
+        self.suitability_provider = suitability_provider
+
+        # Reason counts from the most recent catalogue fetch, plus "total"
+        # and "scan_eligible" totals. Empty until the first fetch.
+        self.last_scan_filter_counts: dict = {}
 
         # Guards concurrent mutation of active_candidates: the six-hour
         # catalogue swap (update_catalog) versus per-evaluation writes from
@@ -141,6 +159,33 @@ class LBankCatalogScanner:
         self._reference_exchange = None
         self._reference_lock = asyncio.Lock()
 
+    def _suitability_scan_decision(self, suitability_status):
+        """Map a suitability status to a scan decision.
+
+        Returns (passes, reason). ``passes`` is None when the symbol must
+        fall back to the volume floor (UNKNOWN, missing packet, or an
+        unrecognized status string) — never silently passing.
+        """
+        if suitability_status == SUITABILITY_SUITABLE:
+            return True, "suitability:SUITABLE"
+        if suitability_status == SUITABILITY_MARGINAL:
+            return True, "suitability:MARGINAL"
+        if suitability_status == SUITABILITY_POOR:
+            return False, "suitability:POOR"
+        return None, "suitability:UNKNOWN:volume-fallback"
+
+    def _scan_eligibility_reason(
+        self, symbol, last_price, suitability_status, *, has_provider: bool
+    ) -> str:
+        if symbol in FORCED_SCAN_SYMBOLS:
+            return "forced:benchmark"
+        if not (0.0 < last_price <= self.max_price):
+            return "price"
+        if not has_provider:
+            return "volume-floor"
+        _decision, reason = self._suitability_scan_decision(suitability_status)
+        return reason
+
     def _temporary_scan_eligibility(
         self,
         symbol: str,
@@ -148,6 +193,7 @@ class LBankCatalogScanner:
         quote_volume: float,
         *,
         currently_eligible: bool = False,
+        suitability_status=None,
     ) -> bool:
         """
         Transitional universe filter.
@@ -155,8 +201,10 @@ class LBankCatalogScanner:
         This is deliberately separate from catalogue membership.
 
         BTC/ETH remain forced because they are benchmark/reference contracts.
-        The rigid volume floor will be removed once LBank execution suitability
-        is available.
+        The suitability layer decides first when a status is supplied:
+        SUITABLE / MARGINAL pass, POOR is blocked, and UNKNOWN (or a
+        missing packet) falls back to the rigid volume floor below, so the
+        universe does not collapse while evidence accumulates.
 
         Hysteresis: an already-eligible contract must fall 20% below the floor
         before losing eligibility, so volume oscillating around the threshold
@@ -172,6 +220,10 @@ class LBankCatalogScanner:
             <= self.max_price
         ):
             return False
+
+        decision, _reason = self._suitability_scan_decision(suitability_status)
+        if decision is not None:
+            return decision
 
         if currently_eligible:
             return quote_volume >= self.min_volume_usdt * 0.8
@@ -208,6 +260,30 @@ class LBankCatalogScanner:
 
             tickers = await exchange.fetch_tickers()
 
+            perpetual_symbols = [
+                symbol
+                for symbol, market in exchange.markets.items()
+                if is_usdt_linear_perpetual(market)
+            ]
+
+            # One bulk suitability lookup for the whole fetch, off the event
+            # loop (sync SQLite reads). Any provider failure falls back to
+            # the volume floor for every symbol — never hard-failing the
+            # catalogue refresh.
+            statuses: Dict[str, Any] = {}
+            has_provider = self.suitability_provider is not None
+            if has_provider:
+                try:
+                    statuses = await asyncio.to_thread(
+                        self.suitability_provider, perpetual_symbols
+                    ) or {}
+                except Exception as exc:
+                    logger.warning(
+                        "Suitability provider failed; falling back to volume filter: %s",
+                        exc,
+                    )
+                    statuses = {}
+
             for (
                 symbol,
                 market,
@@ -241,6 +317,7 @@ class LBankCatalogScanner:
                     or 1.0
                 )
 
+                suitability_status = (statuses.get(symbol) or {}).get("status")
                 scan_eligible = (
                     self._temporary_scan_eligibility(
                         symbol,
@@ -249,6 +326,7 @@ class LBankCatalogScanner:
                         currently_eligible=bool(
                             (self.active_candidates.get(symbol) or {}).get("scan_eligible")
                         ),
+                        suitability_status=suitability_status,
                     )
                 )
 
@@ -272,6 +350,14 @@ class LBankCatalogScanner:
                         "scan_eligible": (
                             scan_eligible
                         ),
+                        "scan_eligibility_reason": (
+                            self._scan_eligibility_reason(
+                                symbol,
+                                last_price,
+                                suitability_status,
+                                has_provider=has_provider,
+                            )
+                        ),
                     }
                 )
 
@@ -282,6 +368,20 @@ class LBankCatalogScanner:
                     -item["quote_volume"],
                     item["symbol"],
                 )
+            )
+
+            reason_counts = Counter(
+                item["scan_eligibility_reason"] for item in catalogue
+            )
+            self.last_scan_filter_counts = {
+                **dict(reason_counts),
+                "total": len(catalogue),
+                "scan_eligible": sum(
+                    1 for item in catalogue if item["scan_eligible"]
+                ),
+            }
+            logger.info(
+                "LBank scan filter counts: %s", self.last_scan_filter_counts
             )
 
             return catalogue

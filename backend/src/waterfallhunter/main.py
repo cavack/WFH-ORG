@@ -298,6 +298,7 @@ scanner = LBankCatalogScanner(
     min_volume_usdt=2_000_000.0,
     dex_client=dex_client,
     onchain_client=onchain_client,
+    suitability_provider=execution_suitability_enricher.for_symbols,
 )
 
 execution_decision_logger = (
