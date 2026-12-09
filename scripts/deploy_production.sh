@@ -413,10 +413,20 @@ install_nginx_site() {
 
 verify_public_edge() {
   local public_url="${WFH_PUBLIC_EDGE_URL:-https://103.75.197.116/dashboard/}"
+  local http_status
   # -k is intentional: the edge certificate is self-signed (no domain
   # exists for Let's Encrypt), so curl cannot validate its chain.
-  curl --fail --silent --show-error --location --max-time 15 -k \
-    --output /dev/null "$public_url"
+  # The edge is behind HTTP basic auth, so an unauthenticated request is
+  # expected to return 401 — curl must not treat the HTTP status as an
+  # error, or that 401 would fail the deploy. Accept 200 or 401: either
+  # proves nginx and the vhost are up (401 additionally proves auth is
+  # enforced). The container healthchecks separately prove the frontend
+  # is up. No credentials are passed to curl here.
+  http_status="$(curl --silent --show-error --location --max-time 15 -k \
+    --output /dev/null --write-out '%{http_code}' "$public_url")" \
+    || fail "public WaterfallHunter edge did not respond"
+  [[ "$http_status" == "200" || "$http_status" == "401" ]] \
+    || fail "public WaterfallHunter edge returned unexpected HTTP status: $http_status"
 }
 
 remove_release_containers_before_compose_handoff() {
@@ -856,6 +866,7 @@ require_command install
 require_command python3
 require_command systemctl
 require_command nginx
+require_command openssl
 require_command curl
 
 [[ "$WFH_DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "WFH_DEPLOY_SHA must be an exact 40-character Git SHA"
