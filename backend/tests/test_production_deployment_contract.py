@@ -1014,10 +1014,24 @@ def test_self_hosted_deploy_uses_runner_temp_artifact_and_root_wrapper() -> None
 
 def test_public_edge_gate_targets_the_dashboard_base_path() -> None:
     text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    edge = text.split("verify_public_edge() {", maxsplit=1)[1].split(
+        "}\n", maxsplit=1
+    )[0]
     assert (
         'local public_url="${WFH_PUBLIC_EDGE_URL:-https://103.75.197.116/dashboard/}"'
-        in text
+        in edge
     )
+    # The edge is behind HTTP basic auth, so an unauthenticated request is
+    # expected to return 401. The check must accept 200 or 401 (either
+    # proves nginx and the vhost are up; 401 additionally proves auth is
+    # enforced) and must NOT use --fail (which would turn the expected 401
+    # into a deploy failure) or pass credentials to curl.
+    assert "--write-out '%{http_code}'" in edge
+    assert '"$http_status" == "200"' in edge
+    assert '"$http_status" == "401"' in edge
+    assert "--fail" not in edge
+    assert " -u " not in edge
+    assert "--user" not in edge
 
 
 
