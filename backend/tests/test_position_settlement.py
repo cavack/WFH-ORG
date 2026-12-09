@@ -147,3 +147,77 @@ def test_bars_outside_the_window_are_ignored() -> None:
 
     assert result["event"] == "NO_HIT"
     assert result["first_stop_at"] is None
+
+
+def test_straddling_bar_is_not_scanned_with_full_bar_coverage() -> None:
+    # Codex review on PR #58 (P1): the time stop (open + 2h, with a
+    # second-precision open) falls inside a 5-minute bar. The straddling
+    # bar's post-cutoff high must not create a stop, and its close must
+    # not set the time-stop exit price.
+    bars = [
+        (0, 100.5, 99.5, 100.0),
+        (300_000, 100.5, 99.5, 100.0),
+        (600_000, 103.0, 99.5, 101.0),
+    ]
+    result = scan_short_position(
+        entry_price=100.0,
+        stop_loss=102.0,
+        take_profit_1=98.0,
+        take_profit_2=96.0,
+        bars=bars,
+        start_ms=0,
+        end_ms=10 * 300_000,
+        time_stop_ms=660_000,
+        bar_ms=300_000,
+    )
+
+    assert result["event"] == "TIME_STOP"
+    assert result["exit_at"] == 660
+    assert result["exit_price"] == 100.0
+
+
+def test_straddling_bar_without_bar_width_keeps_legacy_behaviour() -> None:
+    # Same bars, no bar_ms: the straddling bar is admitted by its start
+    # and its high fires the stop. Legacy behaviour, kept for direct
+    # callers that do not pass a bar width.
+    bars = [
+        (0, 100.5, 99.5, 100.0),
+        (300_000, 100.5, 99.5, 100.0),
+        (600_000, 103.0, 99.5, 101.0),
+    ]
+    result = scan_short_position(
+        entry_price=100.0,
+        stop_loss=102.0,
+        take_profit_1=98.0,
+        take_profit_2=96.0,
+        bars=bars,
+        start_ms=0,
+        end_ms=10 * 300_000,
+        time_stop_ms=660_000,
+    )
+
+    assert result["event"] == "STOP_FIRST"
+    assert result["exit_price"] == 102.0
+
+
+def test_bar_ending_exactly_at_the_cutoff_is_scanned() -> None:
+    # Boundary: a bar whose end equals the cutoff is fully covered, so
+    # its high may fire the stop.
+    bars = [
+        (0, 100.5, 99.5, 100.0),
+        (300_000, 103.0, 99.5, 101.0),
+    ]
+    result = scan_short_position(
+        entry_price=100.0,
+        stop_loss=102.0,
+        take_profit_1=98.0,
+        take_profit_2=96.0,
+        bars=bars,
+        start_ms=0,
+        end_ms=10 * 300_000,
+        time_stop_ms=600_000,
+        bar_ms=300_000,
+    )
+
+    assert result["event"] == "STOP_FIRST"
+    assert result["exit_price"] == 102.0

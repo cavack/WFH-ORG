@@ -49,16 +49,32 @@ PRICE_SOURCE = "closed_1m_trade_ohlcv_proxy"
 # hold)) has closed; a status in this set is appended immediately with
 # settlement basis "early", while runners (TP1 banked, still open toward
 # TP2) and AMBIGUOUS outcomes stay pending until the full horizon matures
-# (basis "matured"). The set is exactly the three decided statuses: other
-# decisive statuses (TP1_THEN_STOP, TP2_FIRST, TP2_AFTER_TP1) also close
-# the position, but they were not in the decision, so they settle at
+# (basis "matured"). The set is the three decided statuses plus
+# LIQUIDATION (F4b, Codex review on PR #58 — see below): other decisive
+# statuses (TP1_THEN_STOP, TP2_FIRST, TP2_AFTER_TP1) also close the
+# position, but they were not in the decision, so they settle at
 # maturity — extending this frozenset is the one-line change if that is
 # ever decided. Early settlement is what makes the live per-day cool-down
 # and loss caps fire same-day (audit 2026-12-09, F4a/F6a): the cool-down
 # counts losses by trigger day, so a loss recorded ~24h late could never
 # be "today's loss".
 EARLY_SETTLEMENT_STATUSES = frozenset(
-    {"STOP_FIRST", "TIME_STOP", "TP1_ONLY_TIME_STOP"}
+    {"STOP_FIRST", "TIME_STOP", "TP1_ONLY_TIME_STOP", "LIQUIDATION"}
+)
+# LIQUIDATION joins the set (Codex review on PR #58): the F4b override
+# (TIME_STOP -> LIQUIDATION when would_liquidate) can only be observed
+# at the window end, so without it a liquidation waited for the 24h
+# maturity gate and its cool-down / loss-cap effects were a day late,
+# defeating the same-day intent of the change. The other decisive
+# statuses (TP1_THEN_STOP, TP2_FIRST, TP2_AFTER_TP1) still settle at
+# maturity on the window-elapsed path (Option A decision); they are
+# early only on the young path (YOUNG_TERMINAL_STATUSES below).
+# Price-terminal statuses decidable from completed bars before the
+# effective window closes: a stop/TP2 hit or a liquidation-threshold
+# breach is final the moment its bar closes. TIME_STOP and
+# TP1_ONLY_TIME_STOP are NOT here: they need the window to elapse.
+YOUNG_TERMINAL_STATUSES = frozenset(
+    {"STOP_FIRST", "TP1_THEN_STOP", "TP2_FIRST", "TP2_AFTER_TP1", "LIQUIDATION"}
 )
 SETTLEMENT_BASIS_EARLY = "early"
 SETTLEMENT_BASIS_MATURED = "matured"
@@ -101,6 +117,7 @@ class LBankSignalOutcomeStore:
         *,
         mature_before: int,
         limit: int = 5,
+        exclude_signal_ids=None,
     ) -> list[dict]:
         try:
             with connect_managed_sqlite(
@@ -108,8 +125,25 @@ class LBankSignalOutcomeStore:
                 timeout=10.0,
             ) as conn:
                 conn.row_factory = sqlite3.Row
+                excluded = sorted(
+                    {
+                        int(signal_id)
+                        for signal_id in (exclude_signal_ids or [])
+                    }
+                )
+                # Parameter order follows the SQL: triggered_at bound,
+                # then the exclusion list, then the LIMIT.
+                params: list = [int(mature_before)]
+                exclusion = ""
+                if excluded:
+                    placeholders = ", ".join("?" for _ in excluded)
+                    exclusion = (
+                        f" AND s.signal_id NOT IN ({placeholders})"
+                    )
+                    params.extend(excluded)
+                params.append(max(1, int(limit)))
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT
                         s.signal_id AS id,
                         s.symbol,
@@ -126,14 +160,11 @@ class LBankSignalOutcomeStore:
                         ON o.signal_id = s.signal_id
                     WHERE
                         o.signal_id IS NULL
-                        AND s.triggered_at <= ?
+                        AND s.triggered_at <= ?{exclusion}
                     ORDER BY s.triggered_at, s.signal_id
                     LIMIT ?
                     """,
-                    (
-                        int(mature_before),
-                        max(1, int(limit)),
-                    ),
+                    tuple(params),
                 ).fetchall()
                 return [dict(row) for row in rows]
         except Exception as exc:
@@ -154,9 +185,13 @@ class LBankSignalOutcomeStore:
         Read path for the per-symbol cool-down (see
         core/symbol_cooldown.py). The query is bounded by resolved time so
         it can use the existing (outcome_status, resolved_at) index; the
-        caller filters by symbol. A store failure returns no rows (the
-        caller logs and proceeds unsuppressed) instead of failing the
-        evaluation that needs the answer.
+        caller filters by symbol. Each row also carries
+        `realized_return_pct` (from `details.postmortem_rules`, added by
+        the evaluator) so the cool-down can count a losing time stop
+        against the per-day loss budget (Codex review on PR #58); rows
+        predating the field carry None. A store failure returns no rows
+        (the caller logs and proceeds unsuppressed) instead of failing
+        the evaluation that needs the answer.
         """
         try:
             with connect_managed_sqlite(
@@ -171,7 +206,8 @@ class LBankSignalOutcomeStore:
                         symbol,
                         outcome_status,
                         signal_triggered_at,
-                        resolved_at
+                        resolved_at,
+                        details_json
                     FROM lbank_signal_outcomes
                     WHERE resolved_at >= ?
                     ORDER BY resolved_at DESC
@@ -182,7 +218,27 @@ class LBankSignalOutcomeStore:
                         max(1, int(limit)),
                     ),
                 ).fetchall()
-                return [dict(row) for row in rows]
+                outcomes: list[dict] = []
+                for row in rows:
+                    outcome = dict(row)
+                    realized = None
+                    details_json = outcome.pop("details_json", None)
+                    if isinstance(details_json, str):
+                        try:
+                            details = json.loads(details_json)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            details = None
+                        if isinstance(details, dict):
+                            rules = details.get("postmortem_rules") or {}
+                            if isinstance(rules, dict):
+                                value = rules.get("realized_return_pct")
+                                if isinstance(value, (int, float)) and not isinstance(
+                                    value, bool
+                                ):
+                                    realized = float(value)
+                    outcome["realized_return_pct"] = realized
+                    outcomes.append(outcome)
+                return outcomes
         except Exception as exc:
             logger.error(
                 "Recent signal outcome query failed: %s",
@@ -190,20 +246,22 @@ class LBankSignalOutcomeStore:
             )
             return []
 
-    def settled_outcomes_with_details(
-        self,
-        *,
-        limit: int = 5000,
-    ) -> list[dict]:
+    def settled_outcomes_with_details(self) -> list[dict]:
         """All settled outcomes with details, oldest first.
 
         Read path for the live loss-cap equity walk (see
         core/loss_caps.py::sized_ledger_from_settled): the walk needs
         every settled outcome since inception, with its
         `details.postmortem_rules.realized_return_pct`, to reconstruct
-        the $150 / 25%-sizing equity ledger. A store failure returns no
-        rows (the caller logs and proceeds unsuppressed) instead of
-        failing the evaluation that needs the answer.
+        the $150 / 25%-sizing equity ledger. There is deliberately no
+        LIMIT here: the previous 5,000-row cap returned only the
+        oldest rows once the table grew past it, so newer outcomes
+        silently stopped affecting the live loss caps and equity
+        (Codex review on PR #58). The table grows by a few rows per
+        day at most, so an untruncated read stays cheap. A store
+        failure returns no rows (the caller logs and proceeds
+        unsuppressed) instead of failing the evaluation that needs
+        the answer.
         """
         try:
             with connect_managed_sqlite(
@@ -222,9 +280,7 @@ class LBankSignalOutcomeStore:
                         details_json
                     FROM lbank_signal_outcomes
                     ORDER BY resolved_at ASC, signal_id ASC
-                    LIMIT ?
                     """,
-                    (max(1, int(limit)),),
                 ).fetchall()
                 return [dict(row) for row in rows]
         except Exception as exc:
@@ -452,6 +508,7 @@ class LBankSignalOutcomeEvaluator:
         *,
         horizon_seconds: int = DEFAULT_HORIZON_SECONDS,
         max_hold_seconds: int | None = None,
+        allow_partial: bool = False,
     ) -> dict:
         """Classify a short signal over closed 1m bars.
 
@@ -461,6 +518,17 @@ class LBankSignalOutcomeEvaluator:
         completeness check covers only the effective window, so a time
         stop does not need a full horizon of candles to settle. With
         `max_hold_seconds=None` the historical 24h behaviour is preserved.
+
+        With `allow_partial` set, bars missing after the last observed
+        bar are tolerated as not-yet-elapsed (the window is still
+        running) instead of DATA_INCOMPLETE, and the scan cannot emit a
+        time stop from a truncated bar list. Only price-terminal events
+        visible in the completed bars (STOP_FIRST, TP2 exits,
+        TP1_THEN_STOP, LIQUIDATION) are decidable early; a gap inside
+        the observed range is still DATA_INCOMPLETE. The settlement
+        worker uses this to settle a terminal loss as soon as its bar
+        closes instead of waiting for the full effective window
+        (Codex review on PR #58).
         """
         trigger_ms = int(signal["triggered_at"]) * 1000
         start_ms = (
@@ -554,7 +622,31 @@ class LBankSignalOutcomeEvaluator:
             effective_seconds
         ) // 60
 
-        if missing or invalid_rows:
+        if allow_partial and observed:
+            # Bars missing after the last observed bar have not elapsed
+            # yet; only a gap inside the observed range is incomplete
+            # data. No observed bar at all is still DATA_INCOMPLETE.
+            last_observed_ms = observed[-1][0]
+            genuine_missing = [
+                timestamp
+                for timestamp in missing
+                if timestamp <= last_observed_ms
+            ]
+            if genuine_missing or invalid_rows:
+                return cls._packet(
+                    "DATA_INCOMPLETE",
+                    start_ms,
+                    end_ms,
+                    effective_seconds,
+                    path_rows,
+                    expected_path_candles,
+                    details={
+                        "missing_candles": len(genuine_missing),
+                        "invalid_candles": invalid_rows,
+                    },
+                    entry=levels["entry"],
+                )
+        elif missing or invalid_rows:
             return cls._packet(
                 "DATA_INCOMPLETE",
                 start_ms,
@@ -593,7 +685,10 @@ class LBankSignalOutcomeEvaluator:
 
         # The settlement scan is shared with the historical replay (see
         # core/position_settlement.py): stop-first ordering, TP tracking,
-        # and the post-mortem time stop live in one place.
+        # and the post-mortem time stop live in one place. In partial
+        # mode the bar list is truncated before the time stop, so no
+        # time stop is passed: a truncated list must yield NO_HIT or
+        # TP1_ONLY (not yet terminal), never a premature TIME_STOP.
         scan = scan_short_position(
             entry_price=levels["entry"],
             stop_loss=levels["stop"],
@@ -602,7 +697,13 @@ class LBankSignalOutcomeEvaluator:
             bars=path_rows,
             start_ms=start_ms,
             end_ms=end_ms,
-            time_stop_ms=end_ms if time_stopped else None,
+            time_stop_ms=(end_ms if time_stopped and not allow_partial else None),
+            # Full-bar coverage (Codex review on PR #58, P1): the
+            # evaluator's cutoffs are minute-aligned, so this changes
+            # nothing here — it is passed so the shared scan cannot
+            # silently use a post-cutoff bar if a caller ever passes
+            # an unaligned cutoff.
+            bar_ms=MINUTE_MS,
         )
         assessment = cls._rule_assessment(
             levels, scan, path_rows, end_ms, signal
@@ -708,6 +809,15 @@ class LBankSignalOutcomeEvaluator:
 class LBankSignalSettlementWorker:
     """Settle mature natural signals without affecting trading decisions."""
 
+    # A cycle fetches at most this many batches of `batch_size` signals.
+    # The loop only continues past a batch that settled nothing (every
+    # row deferred): without it, the oldest deferred rows starve every
+    # newer settleable signal behind them, because the ascending fetch
+    # with LIMIT returns the same rows each cycle (Codex review on
+    # PR #58). The bound keeps one cycle's work finite (at most
+    # batch_size * MAX_SETTLEMENT_BATCHES_PER_CYCLE signals).
+    MAX_SETTLEMENT_BATCHES_PER_CYCLE = 10
+
     def __init__(
         self,
         store: LBankSignalOutcomeStore,
@@ -748,6 +858,45 @@ class LBankSignalSettlementWorker:
             str(mapped_symbol) if mapped_symbol else None,
         )
 
+    @staticmethod
+    def _event_resolved_at(
+        outcome: dict,
+        candles: list,
+        current_time: int,
+    ) -> int:
+        """Event timestamp for a settled outcome, or the poll time.
+
+        The loss is recorded on the day it happened, not the day the
+        worker noticed it: a stop hit at 23:50 UTC belongs to that
+        day's loss budget even if the settlement cycle runs after
+        midnight (Codex review on PR #58). The evaluator records the
+        event bar for price-terminal outcomes and the time-stop bar
+        for time stops; a liquidation falls back to the last observed
+        bar (the threshold was breached by then).
+        """
+        status = str(outcome.get("status") or "")
+        event_at = None
+        if status in {"STOP_FIRST", "TP1_THEN_STOP"}:
+            event_at = outcome.get("first_stop_at")
+        elif status in {"TP2_FIRST", "TP2_AFTER_TP1"}:
+            event_at = outcome.get("first_tp2_at")
+        elif status in {"TIME_STOP", "TP1_ONLY_TIME_STOP"}:
+            event_at = outcome.get("time_stop_at")
+        elif status == "LIQUIDATION" and candles:
+            try:
+                event_at = int(candles[-1][0]) // 1000
+            except (IndexError, TypeError, ValueError):
+                event_at = None
+        if event_at is None:
+            event_at = outcome.get("observation_ended_at")
+        if (
+            isinstance(event_at, int)
+            and not isinstance(event_at, bool)
+            and event_at > 0
+        ):
+            return int(event_at)
+        return int(current_time)
+
     async def settle_once(
         self,
         *,
@@ -774,101 +923,143 @@ class LBankSignalSettlementWorker:
             - 60
             - self.close_delay_seconds
         )
-        signals = self.store.pending_signals(
-            mature_before=effective_mature_before,
-            limit=self.batch_size,
-        )
+        # The fetch also reaches young signals (triggered before
+        # `young_before`: at least one closed bar plus the close
+        # delay), so a price-terminal event is settled as soon as its
+        # bar closes instead of waiting for the effective window
+        # (Codex review on PR #58). The batch is oldest-first, so
+        # mature signals are still processed before young ones.
+        young_before = current_time - 60 - self.close_delay_seconds
         settled = 0
+        seen_ids: set[int] = set()
+        # Fetch past deferred batches (Codex review on PR #58): the
+        # oldest rows can all be deferred (runners / AMBIGUOUS), and
+        # without the loop the next cycle fetches the same rows again
+        # while newer settleable signals wait behind them. A batch
+        # that settles something ends the cycle; a batch that settles
+        # nothing fetches the next oldest rows, excluding the ones
+        # already seen this cycle. Bounded by
+        # MAX_SETTLEMENT_BATCHES_PER_CYCLE.
+        for _batch in range(self.MAX_SETTLEMENT_BATCHES_PER_CYCLE):
+            signals = self.store.pending_signals(
+                mature_before=young_before,
+                limit=self.batch_size,
+                exclude_signal_ids=seen_ids,
+            )
+            if not signals:
+                break
+            batch_settled = 0
 
-        for signal in signals:
-            fully_matured = int(signal["triggered_at"]) <= mature_before
-            exchange, mapped_symbol = self._source(signal)
-            if not exchange or not mapped_symbol:
-                if not fully_matured:
-                    # No evaluation is possible without a source; wait
-                    # for the full horizon instead of recording a
-                    # verdict from zero candles.
-                    continue
-                outcome = LBankSignalOutcomeEvaluator.evaluate(
-                    signal,
-                    [],
-                    horizon_seconds=self.horizon_seconds,
-                    max_hold_seconds=self.max_hold_seconds,
-                )
-                outcome["status"] = "UNRESOLVABLE_SIGNAL_SOURCE"
-                outcome["details"] = {
-                    "reason": "captured exchange or mapped symbol missing",
-                    "settlement": {"basis": SETTLEMENT_BASIS_MATURED},
-                }
-            else:
-                trigger_ms = int(signal["triggered_at"]) * 1000
-                fetch_start_ms = (
-                    trigger_ms // MINUTE_MS
-                ) * MINUTE_MS
-                observation_start_ms = (
-                    trigger_ms
-                    if trigger_ms % MINUTE_MS == 0
-                    else fetch_start_ms + MINUTE_MS
-                )
-                fetch_end_ms = (
-                    observation_start_ms
-                    + (
-                        self.horizon_seconds
-                        if fully_matured
-                        else effective_seconds
-                    )
-                    * 1000
-                )
-                try:
-                    candles = await self.candle_fetcher(
+            for signal in signals:
+                seen_ids.add(int(signal["id"]))
+                fully_matured = int(signal["triggered_at"]) <= mature_before
+                window_elapsed = int(signal["triggered_at"]) <= effective_mature_before
+                resolved_at = current_time
+                exchange, mapped_symbol = self._source(signal)
+                if not exchange or not mapped_symbol:
+                    if not fully_matured:
+                        # No evaluation is possible without a source; wait
+                        # for the full horizon instead of recording a
+                        # verdict from zero candles.
+                        continue
+                    outcome = LBankSignalOutcomeEvaluator.evaluate(
                         signal,
-                        fetch_start_ms,
-                        fetch_end_ms,
+                        [],
+                        horizon_seconds=self.horizon_seconds,
+                        max_hold_seconds=self.max_hold_seconds,
                     )
-                except Exception as exc:
-                    logger.warning(
-                        "Signal outcome candle fetch failed for signal %s: %s",
-                        signal.get("id"),
-                        exc,
-                    )
-                    continue
-
-                if not candles:
-                    continue
-
-                outcome = LBankSignalOutcomeEvaluator.evaluate(
-                    signal,
-                    candles,
-                    horizon_seconds=self.horizon_seconds,
-                    max_hold_seconds=self.max_hold_seconds,
-                )
-                if fully_matured:
-                    # The mature path is unchanged: every status settles
-                    # at the full horizon with basis "matured".
-                    outcome["details"]["settlement"] = {
-                        "basis": SETTLEMENT_BASIS_MATURED
-                    }
-                elif outcome["status"] in EARLY_SETTLEMENT_STATUSES:
-                    outcome["details"]["settlement"] = {
-                        "basis": SETTLEMENT_BASIS_EARLY
+                    outcome["status"] = "UNRESOLVABLE_SIGNAL_SOURCE"
+                    outcome["details"] = {
+                        "reason": "captured exchange or mapped symbol missing",
+                        "settlement": {"basis": SETTLEMENT_BASIS_MATURED},
                     }
                 else:
-                    # Runner (TP1 banked, still open toward TP2) or
-                    # ambiguous intrabar path: the position is not
-                    # closed, or its path is unknowable, so it stays
-                    # pending until the full horizon matures. Nothing is
-                    # recorded yet — the next cycle re-evaluates it from
-                    # the same effective window.
-                    continue
+                    trigger_ms = int(signal["triggered_at"]) * 1000
+                    fetch_start_ms = (
+                        trigger_ms // MINUTE_MS
+                    ) * MINUTE_MS
+                    observation_start_ms = (
+                        trigger_ms
+                        if trigger_ms % MINUTE_MS == 0
+                        else fetch_start_ms + MINUTE_MS
+                    )
+                    fetch_end_ms = (
+                        observation_start_ms
+                        + (
+                            self.horizon_seconds
+                            if fully_matured
+                            else effective_seconds
+                        )
+                        * 1000
+                    )
+                    try:
+                        candles = await self.candle_fetcher(
+                            signal,
+                            fetch_start_ms,
+                            fetch_end_ms,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Signal outcome candle fetch failed for signal %s: %s",
+                            signal.get("id"),
+                            exc,
+                        )
+                        continue
 
-            if self.store.append_outcome(
-                signal,
-                outcome,
-                source_exchange=exchange,
-                source_mapped_symbol=mapped_symbol,
-                resolved_at=current_time,
-            ):
-                settled += 1
+                    if not candles:
+                        continue
+
+                    outcome = LBankSignalOutcomeEvaluator.evaluate(
+                        signal,
+                        candles,
+                        horizon_seconds=self.horizon_seconds,
+                        max_hold_seconds=self.max_hold_seconds,
+                        allow_partial=not window_elapsed,
+                    )
+                    if fully_matured:
+                        # The mature path is unchanged: every status settles
+                        # at the full horizon with basis "matured".
+                        outcome["details"]["settlement"] = {
+                            "basis": SETTLEMENT_BASIS_MATURED
+                        }
+                    elif window_elapsed and outcome["status"] in EARLY_SETTLEMENT_STATUSES:
+                        outcome["details"]["settlement"] = {
+                            "basis": SETTLEMENT_BASIS_EARLY
+                        }
+                    elif not window_elapsed and outcome["status"] in YOUNG_TERMINAL_STATUSES:
+                        # Young signal, window still running: only a
+                        # price-terminal event visible in completed bars
+                        # settles. Runners and ambiguous paths stay pending
+                        # until the window matures.
+                        outcome["details"]["settlement"] = {
+                            "basis": SETTLEMENT_BASIS_EARLY
+                        }
+                    else:
+                        # Runner (TP1 banked, still open toward TP2) or
+                        # ambiguous intrabar path: the position is not
+                        # closed, or its path is unknowable, so it stays
+                        # pending until the full horizon matures. Nothing is
+                        # recorded yet — the next cycle re-evaluates it from
+                        # the same effective window.
+                        continue
+                    resolved_at = self._event_resolved_at(
+                        outcome,
+                        candles,
+                        current_time,
+                    )
+
+                if self.store.append_outcome(
+                    signal,
+                    outcome,
+                    source_exchange=exchange,
+                    source_mapped_symbol=mapped_symbol,
+                    resolved_at=resolved_at,
+                ):
+                    settled += 1
+                    batch_settled += 1
+
+            if batch_settled:
+                break
 
         return settled
 

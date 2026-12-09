@@ -2,40 +2,40 @@
   "confirmation_rules": {
     "all_rules_2pct": {
       "buffer_0_1pct_executed": {
-        "fees": 15.94,
-        "gross": 90.16,
+        "fees": 16.9,
+        "gross": 54.78,
         "liquidations": 0,
-        "net": 74.21,
-        "stopped": 7,
-        "suppressed": 24,
-        "time_stopped": 28
+        "net": 37.87,
+        "stopped": 15,
+        "suppressed": 15,
+        "time_stopped": 29
       },
       "buffer_0_1pct_sized": {
-        "fees": 5.13,
-        "gross": 29.64,
+        "fees": 5.38,
+        "gross": 18.29,
         "liquidations": 0,
-        "net": 24.51,
-        "stopped": 7,
-        "suppressed": 24,
-        "time_stopped": 28
+        "net": 12.91,
+        "stopped": 15,
+        "suppressed": 15,
+        "time_stopped": 29
       },
       "close_beyond_executed": {
-        "fees": 16.09,
-        "gross": 92.98,
+        "fees": 16.9,
+        "gross": 57.39,
         "liquidations": 0,
-        "net": 76.89,
-        "stopped": 5,
-        "suppressed": 22,
-        "time_stopped": 28
+        "net": 40.49,
+        "stopped": 11,
+        "suppressed": 15,
+        "time_stopped": 29
       },
       "close_beyond_sized": {
-        "fees": 5.22,
-        "gross": 31.3,
+        "fees": 5.34,
+        "gross": 19.68,
         "liquidations": 0,
-        "net": 26.08,
-        "stopped": 5,
-        "suppressed": 22,
-        "time_stopped": 28
+        "net": 14.34,
+        "stopped": 11,
+        "suppressed": 15,
+        "time_stopped": 29
       }
     },
     "stop_2pct": {
@@ -86,294 +86,294 @@
   "friction_grid": {
     "all_rules_2pct_executed": {
       "spread_0bps_slip_0.1pct": {
-        "fees": 15.71,
-        "gross": 93.37,
+        "fees": 16.9,
+        "gross": 54.29,
         "liquidations": 0,
-        "net": 77.66,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 37.39,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_0bps_slip_0.25pct": {
-        "fees": 15.71,
-        "gross": 91.94,
+        "fees": 16.9,
+        "gross": 51.51,
         "liquidations": 0,
-        "net": 76.24,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 34.6,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_0bps_slip_0.5pct": {
-        "fees": 15.71,
-        "gross": 89.57,
+        "fees": 16.9,
+        "gross": 46.87,
         "liquidations": 0,
-        "net": 73.86,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 29.97,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_0bps_slip_0pct": {
-        "fees": 15.71,
-        "gross": 94.32,
+        "fees": 16.9,
+        "gross": 56.14,
         "liquidations": 0,
-        "net": 78.61,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 39.24,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_10bps_slip_0.1pct": {
-        "fees": 15.71,
-        "gross": 88.27,
+        "fees": 16.9,
+        "gross": 48.2,
         "liquidations": 0,
-        "net": 72.56,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 31.3,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_10bps_slip_0.25pct": {
-        "fees": 15.71,
-        "gross": 86.85,
+        "fees": 16.9,
+        "gross": 45.42,
         "liquidations": 0,
-        "net": 71.14,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 28.52,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_10bps_slip_0.5pct": {
-        "fees": 15.71,
-        "gross": 84.47,
+        "fees": 16.9,
+        "gross": 40.78,
         "liquidations": 0,
-        "net": 68.76,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 23.88,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_10bps_slip_0pct": {
-        "fees": 15.71,
-        "gross": 89.22,
+        "fees": 16.9,
+        "gross": 50.06,
         "liquidations": 0,
-        "net": 73.51,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 33.15,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_20bps_slip_0.1pct": {
-        "fees": 15.71,
-        "gross": 83.17,
+        "fees": 16.9,
+        "gross": 42.12,
         "liquidations": 0,
-        "net": 67.46,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 25.21,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_20bps_slip_0.25pct": {
-        "fees": 15.71,
-        "gross": 81.75,
+        "fees": 16.9,
+        "gross": 39.33,
         "liquidations": 0,
-        "net": 66.04,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 22.43,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_20bps_slip_0.5pct": {
-        "fees": 15.71,
-        "gross": 79.37,
+        "fees": 16.9,
+        "gross": 34.7,
         "liquidations": 0,
-        "net": 63.66,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 17.79,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_20bps_slip_0pct": {
-        "fees": 15.71,
-        "gross": 84.12,
+        "fees": 16.9,
+        "gross": 43.97,
         "liquidations": 0,
-        "net": 68.42,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 27.07,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_5bps_slip_0.1pct": {
-        "fees": 15.71,
-        "gross": 90.82,
+        "fees": 16.9,
+        "gross": 51.25,
         "liquidations": 0,
-        "net": 75.11,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 34.34,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_5bps_slip_0.25pct": {
-        "fees": 15.71,
-        "gross": 89.39,
+        "fees": 16.9,
+        "gross": 48.46,
         "liquidations": 0,
-        "net": 73.69,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 31.56,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_5bps_slip_0.5pct": {
-        "fees": 15.71,
-        "gross": 87.02,
+        "fees": 16.9,
+        "gross": 43.83,
         "liquidations": 0,
-        "net": 71.31,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 26.92,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_5bps_slip_0pct": {
-        "fees": 15.71,
-        "gross": 91.77,
+        "fees": 16.9,
+        "gross": 53.1,
         "liquidations": 0,
-        "net": 76.06,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 36.2,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       }
     },
     "all_rules_2pct_sized": {
       "spread_0bps_slip_0.1pct": {
-        "fees": 5.08,
-        "gross": 30.24,
+        "fees": 5.38,
+        "gross": 18.11,
         "liquidations": 0,
-        "net": 25.15,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 12.73,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_0bps_slip_0.25pct": {
-        "fees": 5.08,
-        "gross": 29.69,
+        "fees": 5.36,
+        "gross": 17.02,
         "liquidations": 0,
-        "net": 24.61,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 11.66,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_0bps_slip_0.5pct": {
-        "fees": 5.07,
-        "gross": 28.79,
+        "fees": 5.33,
+        "gross": 15.23,
         "liquidations": 0,
-        "net": 23.72,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 9.9,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_0bps_slip_0pct": {
-        "fees": 5.09,
-        "gross": 30.6,
+        "fees": 5.39,
+        "gross": 18.83,
         "liquidations": 0,
-        "net": 25.51,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 13.44,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_10bps_slip_0.1pct": {
-        "fees": 5.07,
-        "gross": 28.74,
+        "fees": 5.35,
+        "gross": 16.29,
         "liquidations": 0,
-        "net": 23.67,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 10.94,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_10bps_slip_0.25pct": {
-        "fees": 5.06,
-        "gross": 28.2,
+        "fees": 5.34,
+        "gross": 15.22,
         "liquidations": 0,
-        "net": 23.14,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 9.89,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_10bps_slip_0.5pct": {
-        "fees": 5.05,
-        "gross": 27.31,
+        "fees": 5.31,
+        "gross": 13.45,
         "liquidations": 0,
-        "net": 22.26,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 8.14,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_10bps_slip_0pct": {
-        "fees": 5.07,
-        "gross": 29.1,
+        "fees": 5.36,
+        "gross": 17.01,
         "liquidations": 0,
-        "net": 24.03,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 11.65,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_20bps_slip_0.1pct": {
-        "fees": 5.05,
-        "gross": 27.25,
+        "fees": 5.33,
+        "gross": 14.5,
         "liquidations": 0,
-        "net": 22.2,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 9.17,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_20bps_slip_0.25pct": {
-        "fees": 5.04,
-        "gross": 26.72,
+        "fees": 5.31,
+        "gross": 13.44,
         "liquidations": 0,
-        "net": 21.67,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 8.13,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_20bps_slip_0.5pct": {
-        "fees": 5.03,
-        "gross": 25.83,
+        "fees": 5.28,
+        "gross": 11.68,
         "liquidations": 0,
-        "net": 20.8,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 6.4,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_20bps_slip_0pct": {
-        "fees": 5.05,
-        "gross": 27.61,
+        "fees": 5.34,
+        "gross": 15.21,
         "liquidations": 0,
-        "net": 22.55,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 9.87,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_5bps_slip_0.1pct": {
-        "fees": 5.08,
-        "gross": 29.49,
+        "fees": 5.37,
+        "gross": 17.2,
         "liquidations": 0,
-        "net": 24.41,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 11.83,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_5bps_slip_0.25pct": {
-        "fees": 5.07,
-        "gross": 28.95,
+        "fees": 5.35,
+        "gross": 16.12,
         "liquidations": 0,
-        "net": 23.88,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 10.77,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_5bps_slip_0.5pct": {
-        "fees": 5.06,
-        "gross": 28.05,
+        "fees": 5.32,
+        "gross": 14.34,
         "liquidations": 0,
-        "net": 22.99,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 9.02,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "spread_5bps_slip_0pct": {
-        "fees": 5.08,
-        "gross": 29.85,
+        "fees": 5.38,
+        "gross": 17.92,
         "liquidations": 0,
-        "net": 24.77,
-        "stopped": 8,
-        "suppressed": 25,
-        "time_stopped": 26
+        "net": 12.54,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       }
     },
     "stop_2pct_executed": {
@@ -744,78 +744,78 @@
   "price_noise": {
     "all_rules_2pct_executed": {
       "+0.1pct": {
-        "fees": 15.65,
-        "gross": 90.9,
+        "fees": 16.9,
+        "gross": 51.89,
         "liquidations": 0,
-        "net": 75.25,
-        "stopped": 9,
-        "suppressed": 26,
-        "time_stopped": 24
+        "net": 34.99,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "+0.25pct": {
-        "fees": 15.65,
-        "gross": 77.85,
+        "fees": 16.9,
+        "gross": 38.5,
         "liquidations": 0,
-        "net": 62.2,
-        "stopped": 10,
-        "suppressed": 26,
-        "time_stopped": 23
+        "net": 21.6,
+        "stopped": 18,
+        "suppressed": 15,
+        "time_stopped": 26
       },
       "-0.1pct": {
-        "fees": 15.94,
-        "gross": 95.44,
+        "fees": 16.9,
+        "gross": 60.89,
         "liquidations": 0,
-        "net": 79.5,
-        "stopped": 7,
-        "suppressed": 24,
-        "time_stopped": 28
+        "net": 43.98,
+        "stopped": 15,
+        "suppressed": 15,
+        "time_stopped": 29
       },
       "-0.25pct": {
-        "fees": 16.23,
-        "gross": 100.26,
+        "fees": 16.9,
+        "gross": 70.84,
         "liquidations": 0,
-        "net": 84.03,
-        "stopped": 5,
-        "suppressed": 21,
-        "time_stopped": 31
+        "net": 53.94,
+        "stopped": 10,
+        "suppressed": 15,
+        "time_stopped": 32
       }
     },
     "all_rules_2pct_sized": {
       "+0.1pct": {
-        "fees": 5.04,
-        "gross": 30.1,
+        "fees": 5.37,
+        "gross": 17.71,
         "liquidations": 0,
-        "net": 25.06,
-        "stopped": 9,
-        "suppressed": 26,
-        "time_stopped": 24
+        "net": 12.34,
+        "stopped": 17,
+        "suppressed": 15,
+        "time_stopped": 27
       },
       "+0.25pct": {
-        "fees": 5.01,
-        "gross": 27.74,
+        "fees": 5.34,
+        "gross": 15.31,
         "liquidations": 0,
-        "net": 22.73,
-        "stopped": 10,
-        "suppressed": 26,
-        "time_stopped": 23
+        "net": 9.98,
+        "stopped": 18,
+        "suppressed": 15,
+        "time_stopped": 26
       },
       "-0.1pct": {
-        "fees": 5.15,
-        "gross": 31.19,
+        "fees": 5.41,
+        "gross": 20.14,
         "liquidations": 0,
-        "net": 26.04,
-        "stopped": 7,
-        "suppressed": 24,
-        "time_stopped": 28
+        "net": 14.73,
+        "stopped": 15,
+        "suppressed": 15,
+        "time_stopped": 29
       },
       "-0.25pct": {
-        "fees": 5.29,
-        "gross": 32.85,
+        "fees": 5.48,
+        "gross": 24.49,
         "liquidations": 0,
-        "net": 27.56,
-        "stopped": 5,
-        "suppressed": 21,
-        "time_stopped": 31
+        "net": 19.01,
+        "stopped": 10,
+        "suppressed": 15,
+        "time_stopped": 32
       }
     },
     "stop_2pct_executed": {
@@ -1335,12 +1335,12 @@
   },
   "stop_hunts": {
     "all_rules_2pct": {
-      "marginal_lt_0_05pct": 2,
-      "marginal_lt_0_1pct": 4,
-      "marginal_lt_0_25pct": 6,
-      "max_exceedance_pct": 2.2692,
-      "median_exceedance_pct": 0.1266,
-      "stops": 8
+      "marginal_lt_0_05pct": 3,
+      "marginal_lt_0_1pct": 5,
+      "marginal_lt_0_25pct": 12,
+      "max_exceedance_pct": 2.3251,
+      "median_exceedance_pct": 0.1582,
+      "stops": 17
     },
     "stop_2pct": {
       "marginal_lt_0_05pct": 8,

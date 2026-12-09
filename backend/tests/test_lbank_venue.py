@@ -14,8 +14,10 @@ The calibration does NOT change the verdict: all-rules 2% stays
 profitable in both sizings, and the generic worst cell (20 bps +
 0.5%) stays below the LBank central case. What it does change is
 the margin: stop-2% alone executed falls from +45.41/+25.36 to
-+30.83/+10.91, and the sized 2%-vs-3% ranking becomes a dead heat
-(all-rules 2% +27.84/+22.78 vs all-rules 3% +28.02/+22.67).
++30.83/+10.91, and the sized 2%-vs-3% ranking now favours 3%
+(all-rules 2% +12.98/+7.66 vs all-rules 3% +21.25/+15.87) after
+the Codex cool-down future-leak fix (PR #58) removed the lookahead
+that had flattered the tighter 2% stop's re-entries.
 """
 
 from pathlib import Path
@@ -235,8 +237,8 @@ def test_lbank_calibrated_executed_acceptance(positions_and_klines, venue):
         "baseline": (-156.69, -176.74),
         "stop_2pct": (30.83, 10.91),
         "stop_3pct": (27.94, 8.01),
-        "all_rules_2pct": (88.92, 73.27),
-        "all_rules_3pct": (79.46, 62.88),
+        "all_rules_2pct": (42.11, 25.24),
+        "all_rules_3pct": (55.03, 38.17),
     }
     specs = {
         "baseline": dict(stop_pct=None, leverage=None, cooldown=False, time_stop=False),
@@ -263,8 +265,8 @@ def test_lbank_calibrated_sized_acceptance(positions_and_klines, venue):
         "baseline": (-13.67, -19.56, 130.44),
         "stop_2pct": (11.85, 5.80, 155.80),
         "stop_3pct": (18.98, 12.77, 162.77),
-        "all_rules_2pct": (27.84, 22.78, 172.78),
-        "all_rules_3pct": (28.02, 22.67, 172.67),
+        "all_rules_2pct": (12.98, 7.66, 157.66),
+        "all_rules_3pct": (21.25, 15.87, 165.87),
     }
     specs = {
         "baseline": dict(stop_pct=None, leverage=None, cooldown=False, time_stop=False),
@@ -285,12 +287,17 @@ def test_lbank_calibrated_sized_acceptance(positions_and_klines, venue):
         assert result["depth_unfilled"] == 0
 
 
-def test_lbank_calibrated_2pct_vs_3pct_is_a_dead_heat_on_sized(
+def test_lbank_calibrated_3pct_leads_2pct_after_cooldown_fix(
     positions_and_klines, venue
 ):
-    # The calibration erases the 2%-vs-3% margin on the $150 sized
-    # account: gross differs by $0.18, net by $0.12. On executed size
-    # 2% still wins clearly (+88.92 vs +79.46).
+    # The old dead heat is gone: after the Codex cool-down
+    # future-leak fix (PR #58) the 3% stop leads 2% on the $150 sized
+    # account by $8.27 gross / $8.21 net, and on executed size by
+    # $12.92 gross. The lookahead had flattered the tighter 2% stop
+    # by suppressing its losing re-entries with future information;
+    # with the leak removed, 2% falls further than 3% in both sizings.
+    # The second Codex round (full-bar coverage, PR #58) moved both
+    # totals down again but the ranking holds.
     positions, klines = positions_and_klines
     sized_2 = replay_sized_variant(
         positions, klines,
@@ -302,8 +309,12 @@ def test_lbank_calibrated_2pct_vs_3pct_is_a_dead_heat_on_sized(
         stop_pct=3.0, leverage=MAX_LEVERAGE, cooldown=True, time_stop=True,
         venue=venue,
     )
-    assert abs(sized_2["total_pnl"] - sized_3["total_pnl"]) < 0.20
-    assert abs(sized_2["net_pnl"] - sized_3["net_pnl"]) < 0.20
+    assert sized_3["total_pnl"] - sized_2["total_pnl"] == pytest.approx(
+        8.27, abs=0.01
+    )
+    assert sized_3["net_pnl"] - sized_2["net_pnl"] == pytest.approx(
+        8.21, abs=0.01
+    )
     executed_2 = replay_variant(
         positions, klines,
         stop_pct=2.0, leverage=MAX_LEVERAGE, cooldown=True, time_stop=True,
@@ -314,7 +325,9 @@ def test_lbank_calibrated_2pct_vs_3pct_is_a_dead_heat_on_sized(
         stop_pct=3.0, leverage=MAX_LEVERAGE, cooldown=True, time_stop=True,
         venue=venue,
     )
-    assert executed_2["total_pnl"] - executed_3["total_pnl"] > 5.0
+    assert executed_3["total_pnl"] - executed_2["total_pnl"] == pytest.approx(
+        12.92, abs=0.01
+    )
 
 
 def test_lbank_calibrated_beats_the_generic_worst_cell(
@@ -331,8 +344,8 @@ def test_lbank_calibrated_beats_the_generic_worst_cell(
         positions, klines,
         entry_spread_bps=20.0, stop_slippage_pct=0.5, **spec
     )
-    assert calibrated["total_pnl"] == pytest.approx(88.92, abs=0.01)
-    assert stress["total_pnl"] == pytest.approx(79.37, abs=0.01)
+    assert calibrated["total_pnl"] == pytest.approx(42.11, abs=0.01)
+    assert stress["total_pnl"] == pytest.approx(34.70, abs=0.01)
     assert calibrated["total_pnl"] > stress["total_pnl"]
 
 

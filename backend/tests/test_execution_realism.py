@@ -176,14 +176,14 @@ def test_friction_worst_cell_all_rules_still_profitable(positions_and_klines):
         stop_pct=2.0, leverage=5.0, cooldown=True, time_stop=True,
         entry_spread_bps=20.0, stop_slippage_pct=0.5,
     )
-    assert result["total_pnl"] == pytest.approx(79.37, abs=0.01)
-    assert result["net_pnl"] == pytest.approx(63.66, abs=0.01)
+    assert result["total_pnl"] == pytest.approx(34.70, abs=0.01)
+    assert result["net_pnl"] == pytest.approx(17.79, abs=0.01)
 
 
 def test_friction_worst_cell_stop_2pct_alone_goes_net_negative(positions_and_klines):
     # Extreme cell (20 bps spread + 0.5% stop slippage): the stop-only
     # variant does NOT survive friction. The all-rules variant does
-    # (worst cell +79.37 gross / +63.66 net).
+    # (worst cell +34.70 gross / +17.79 net).
     positions, klines = positions_and_klines
     result = replay_variant(
         positions, klines,
@@ -239,8 +239,8 @@ def test_price_noise_range_all_rules(positions_and_klines):
     spec = dict(stop_pct=2.0, leverage=5.0, cooldown=True, time_stop=True)
     worst = replay_variant(positions, shift_klines(klines, 0.25), **spec)
     best = replay_variant(positions, shift_klines(klines, -0.25), **spec)
-    assert worst["total_pnl"] == pytest.approx(77.85, abs=0.01)
-    assert best["total_pnl"] == pytest.approx(100.26, abs=0.01)
+    assert worst["total_pnl"] == pytest.approx(38.50, abs=0.01)
+    assert best["total_pnl"] == pytest.approx(70.84, abs=0.01)
     assert worst["total_pnl"] > 0
 
 

@@ -167,6 +167,35 @@ def test_tp1_then_stop_gross_r_is_unavailable_without_exit_allocation_policy():
     ) is None
 
 
+def test_liquidation_classifies_as_stop_loss():
+    # Codex review on PR #58 (F4b): the evaluator writes LIQUIDATION
+    # when the adverse move crossed the liquidation threshold. It must
+    # classify as an observed STOP loss (-1.0R) with complete
+    # provenance, not fall through to UNAVAILABLE with gross_r unset.
+    import waterfallhunter.main as main
+
+    assert main._decision_outcome_classification("LIQUIDATION") == "STOP"
+    assert main._decision_outcome_gross_r(
+        "STOP",
+        "LIQUIDATION",
+        {
+            "entry_price": 100.0,
+            "stop_loss": 102.0,
+            "take_profit_1": 98.0,
+            "take_profit_2": 96.0,
+        },
+        [],
+    ) == -1.0
+    assert main._entry_outcome_provenance_complete(
+        {
+            "source_revision": "a" * 40,
+            "decision_contract_sha256": "b" * 64,
+        },
+        "STOP",
+        -1.0,
+    ) is True
+
+
 def test_entry_outcome_resolver_retries_incomplete_window(monkeypatch):
     import waterfallhunter.main as main
 
@@ -816,3 +845,43 @@ def test_entry_outcome_resolver_terminalizes_no_candles_after_bounded_retry_age(
     assert result["outcome_status"] == "UNAVAILABLE"
     assert result["classification"] == "UNAVAILABLE"
     assert "retry window exhausted" in result["reason"]
+
+
+def test_symbol_cooldown_lookup_covers_prior_day_liquidation(tmp_path, monkeypatch):
+    # Codex review on PR #58: a liquidation resolved at 23:00 UTC is
+    # still inside its four-hour cool-down at 01:00 UTC the next day,
+    # but a midnight-bounded lookup excluded it and the cool-down
+    # silently lapsed. The live lookup extends back by the cool-down.
+    import sqlite3
+
+    from schema_test_support import migrate_test_database
+    from waterfallhunter.core.lbank_signal_outcome import LBankSignalOutcomeStore
+    import waterfallhunter.main as main
+
+    db_path = tmp_path / "cooldown.db"
+    migrate_test_database(db_path)
+    store = LBankSignalOutcomeStore(str(db_path))
+    liquidated_at = 1_792_018_800  # 2026-10-14 23:00 UTC
+    now = 1_792_026_000  # 2026-10-15 01:00 UTC
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO lbank_signal_outcomes (
+                signal_id, symbol, outcome_status, signal_triggered_at,
+                horizon_seconds, price_source, observed_candles,
+                expected_candles, details_json, observational_only,
+                trade_eligible, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                1, "WAL/USDT:USDT", "LIQUIDATION", liquidated_at,
+                120, "test", 1, 1, "{}", 1, None, liquidated_at,
+            ),
+        )
+    monkeypatch.setattr(main, "signal_outcome_store", store)
+
+    suppression = main._symbol_cooldown_suppression("WAL/USDT:USDT", now)
+
+    assert suppression is not None
+    assert suppression["reason"] == "LIQUIDATION_COOLDOWN"
+    assert suppression["suppressed_until"] == liquidated_at + 4 * 3_600

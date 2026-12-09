@@ -47,12 +47,22 @@ DEFAULT_COOLDOWN_SECONDS = 4 * 3_600
 PER_DAY_LOSS_LIMIT = 1
 
 # Outcome statuses that consume the per-day loss budget. TP1_THEN_STOP
-# banked TP1 first, so it is not a loss; TIME_STOP/TIMEOUT are flat exits.
-# A LIQUIDATION is a loss too (decision 2026-12-09, F4b): after its 4h
-# cool-down expires, the per-day rule still blocks the symbol for the
-# rest of the UTC day, so a liquidation cannot be followed by a fresh
-# entry later the same day once the cool-down lapses.
+# banked TP1 first, so it is not a loss. A LIQUIDATION is a loss too
+# (decision 2026-12-09, F4b): after its 4h cool-down expires, the
+# per-day rule still blocks the symbol for the rest of the UTC day, so
+# a liquidation cannot be followed by a fresh entry later the same day
+# once the cool-down lapses. A TIME_STOP / TP1_ONLY_TIME_STOP is a loss
+# only when its realized return is negative (Codex review on PR #58):
+# the scan exits a time stop at the last bar's close, which can be
+# above entry — the old "flat exit" reading let a losing time stop be
+# followed by a fresh same-symbol entry the same day. Those statuses
+# are counted in `suppression_for` below, not in this set, because
+# they need the return to decide.
 LOSS_OUTCOME_STATUSES = frozenset({"STOP_FIRST", "LIQUIDATION"})
+
+# Time-stop statuses that consume the per-day loss budget when their
+# realized return is negative (Codex review on PR #58).
+LOSING_TIME_STOP_STATUSES = frozenset({"TIME_STOP", "TP1_ONLY_TIME_STOP"})
 
 # Liquidation status: emitted by the historical replay (the export records
 # forced closes) and by the live outcome evaluator when its exit-aware
@@ -70,6 +80,32 @@ def utc_day_start(epoch_seconds: int) -> int:
         int(epoch_seconds), tz=datetime.timezone.utc
     )
     return int(moment.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
+def _row_realized_return(row: dict) -> float | None:
+    """Signed realized return of an outcome row, or None if unknown.
+
+    The live store carries `realized_return_pct` (percent, from the
+    evaluator's `details.postmortem_rules`); the replay history carries
+    `pnl` (USDT). Either sign decides a loss; a row with neither keeps
+    the old behaviour (not counted as a loss).
+    """
+    for key in ("realized_return_pct", "pnl"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def _is_loss_row(row: dict) -> bool:
+    """Whether an outcome row consumes the per-day loss budget."""
+    status = str(row.get("outcome_status") or "")
+    if status in LOSS_OUTCOME_STATUSES:
+        return True
+    if status in LOSING_TIME_STOP_STATUSES:
+        realized = _row_realized_return(row)
+        return realized is not None and realized < 0
+    return False
 
 
 def suppression_for(
@@ -93,6 +129,23 @@ def suppression_for(
     symbol_outcomes = [
         row for row in outcomes or [] if str(row.get("symbol") or "") == symbol
     ]
+    # An outcome resolved after `now` has not happened yet at the
+    # candidate time. The historical replay appends a completed
+    # position's outcome to history before its resolved_at, so an
+    # overlapping position opened earlier would otherwise be
+    # suppressed by a loss that was still in the future when it opened
+    # (Codex review on PR #58). Only rows proven to be in the future
+    # are excluded; rows without a usable resolved_at keep the
+    # existing behaviour (the liquidation check already skips them).
+    symbol_outcomes = [
+        row
+        for row in symbol_outcomes
+        if not (
+            isinstance(row.get("resolved_at"), int)
+            and not isinstance(row.get("resolved_at"), bool)
+            and int(row["resolved_at"]) > now
+        )
+    ]
 
     for row in symbol_outcomes:
         if str(row.get("outcome_status") or "") in LIQUIDATION_OUTCOME_STATUSES:
@@ -112,7 +165,7 @@ def suppression_for(
     losses_today_rows = [
         row
         for row in symbol_outcomes
-        if str(row.get("outcome_status") or "") in LOSS_OUTCOME_STATUSES
+        if _is_loss_row(row)
         and isinstance(row.get("signal_triggered_at"), int)
         and not isinstance(row.get("signal_triggered_at"), bool)
         and int(row["signal_triggered_at"]) >= day_start

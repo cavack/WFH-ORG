@@ -30,8 +30,8 @@ plus the MEXC USDT-perp M5 klines needed to replay them.
   variants in both sizings, the gross-delta decomposition (reconciles
   to the cent), the funding sensitivity, and per-symbol venue notes
   (spread, tick, depth, walk at $37.50 and at max executed notional,
-  funding). Calibrated all-rules 2%: executed +89.51/+73.73, sized
-  +28.09/+22.99 (equity $172.99).
+  funding). Calibrated all-rules 2%: executed +42.11/+25.24, sized
+  +12.98/+7.66 (equity $157.66).
 
 ## File integrity (SHA-256, sizes as committed)
 
@@ -39,20 +39,19 @@ plus the MEXC USDT-perp M5 klines needed to replay them.
 |---|---|---|
 | `lbank-perps-postmortem-2026-12-08.csv` | 26,521 | `29633cd25dedcd86a3444cd5f91e68d2e81fded30a3b704d61e766e4a043780f` |
 | `lbank_venue_2026-12-09.json` | 156,873 | `66f9fce689a2159287586b46dfce6f78d92e53962adacd62cb13d5245c411507` |
-| `lbank_venue_calibration_2026-12-09.json` | 35,159 | `7d4016aeb302beb319641f07d690b7852eea189202bb1ed61363d4c8089800a5` |
-| `placebo_2026-12-09.json` | 72,867 | `32dce291156f3e2330a562848ff6d8bb0315c7555db38e505c922df73fd3dbb2` |
+| `lbank_venue_calibration_2026-12-09.json` | 35,159 | `133eee4aaeca8c7fd64afed4c0a0c16034eaec05eff2cc3231d7a363fe6547c2` |
+| `placebo_2026-12-09.json` | 72,752 | `2fbb73b9008786f8e51478e9f5632b14acb5216eb482b5d6bce49eca90c70095` |
 | `klines/` (45 files, 1,784 bars total) | 101,713 | per-file hashes verified against the full capture (`~/workspace/lbank_hist/`): all 45 match — see `core.lbank_bundle.trim_klines_for_positions` and the audit record |
 
-The placebo hash above is the fixed-code 500-run report (seed
-20261209), re-run 2026-12-09 after the audit fixes (no `forced`
-leakage into the entry-time arm; rejection sampling so shifted
-windows land on covered bars). All four percentiles are unchanged
-vs the pre-fix report (98.2 / 88.6 / 98.6 / 98.4); the only moved
-summary is the entry-time all-rules median (−0.37 → −0.29). The
-pre-fix report is backed up at `~/workspace/placebo_before_fix.json`
-(outside the repo). If the report is replaced again, this table
-must be re-computed in the same commit — a stale hash here is a
-silent dataset change.
+The placebo hash above is the second-Codex-round 500-run report
+(seed 20261209), re-run 2026-12-09 after the PR #58 fixes
+(full-bar coverage, cap-ledger resolved-time filter, losing
+TIME_STOPs in the daily budget, LIQUIDATION in the early-settlement
+allowlist). Percentiles are now 94.8 / 88.6 / 82.4 / 98.4 — no
+all-rules arm beats p95. The pre-fix report is backed up at
+`~/workspace/placebo_before_fix.json` (outside the repo). If the
+report is replaced again, this table must be re-computed in the
+same commit — a stale hash here is a silent dataset change.
 
 ## Price-source note: why MEXC, and the geo-blocks
 

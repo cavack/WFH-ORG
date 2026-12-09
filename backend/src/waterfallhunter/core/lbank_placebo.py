@@ -119,16 +119,25 @@ def _bar_ms_for(epoch_seconds: int) -> int:
 
 
 def _window_covered(bar_ms_set: set[int], open_time: int, close_time: int) -> bool:
-    """Both the open- and close-containing M5 bars exist in the kline set.
+    """Every M5 bar across the window exists in the kline set.
 
-    Trimmed fixture klines have gaps outside position windows; a shifted
-    window landing in a gap would make replay_position return
-    UNTESTED_ACTUAL and bypass the rules entirely. The check mirrors
-    core.lbank_replay._bar_containing (bar timestamp == 5-minute grid).
+    Trimmed fixture klines have gaps; a shifted window landing in a
+    gap would make replay_position return UNTESTED_ACTUAL and bypass
+    the rules entirely. Checking only the open- and close-containing
+    bars is not enough: a window can have both endpoints present
+    while crossing a missing interval in the middle, and the replay
+    then scans the sparse bars without seeing the highs or lows that
+    would have stopped or liquidated the position (Codex review on
+    PR #58). The check mirrors core.lbank_replay._bar_containing
+    (bar timestamp == 5-minute grid).
     """
-    return (
-        _bar_ms_for(open_time) in bar_ms_set
-        and _bar_ms_for(close_time) in bar_ms_set
+    first_ms = _bar_ms_for(open_time)
+    last_ms = _bar_ms_for(close_time)
+    if last_ms < first_ms:
+        return False
+    return all(
+        timestamp in bar_ms_set
+        for timestamp in range(first_ms, last_ms + 1, 300_000)
     )
 
 

@@ -232,10 +232,10 @@ Scan totals, gross of the 20.04 USDT export fees:
 | **3% stop** | **+33.27** | **+13.23** | 21 | 0 | 0 | 0 |
 | 5% stop | −39.45 | −59.49 | 19 | 0 | 0 | 0 |
 | 8% stop | −98.77 | −118.81 | 8 | 0 | 0 | 0 |
-| 2% stop + cool-down | +100.26 | +84.59 | 14 | 0 | 25 | 0 |
-| 2% stop + time stop | +49.78 | +29.74 | 25 | 32 | 0 | 0 |
-| all rules, 2% stop | +94.32 | +78.61 | 8 | 26 | 25 | 0 |
-| all rules, 3% stop | +84.42 | +67.78 | 3 | 31 | 18 | 0 |
+| 2% stop + cool-down | +77.06 | +60.03 | 26 | 0 | 13 | 0 |
+| 2% stop + time stop | +31.10 | +11.05 | 25 | 32 | 0 | 0 |
+| all rules, 2% stop | +56.14 | +39.24 | 17 | 27 | 15 | 0 |
+| all rules, 3% stop | +60.24 | +43.34 | 5 | 32 | 15 | 0 |
 
 The 2% and 3% rows reproduce the post-mortem counterfactuals exactly
 (+45.41 / +33.27). The 1%/5%/8% rows reproduce them too — the shared
@@ -243,11 +243,30 @@ scan is the same code the original test used, now with the rules
 factored into `core/`.
 
 Per-rule attribution (gross, vs baseline −156.69): the 2% stop alone
-adds +202.10; the cool-down adds +54.85 over stop-only (it kills the
-WAL Oct-14 revenge chain: 25 suppressed re-entries); the time stop
-adds +4.37 over stop-only; combined +251.01. The cool-down and time
-stop interact (not additive): once the cool-down suppresses
-re-entries, fewer positions remain to be time-stopped.
+adds +202.10; the cool-down adds +31.65 over stop-only (it kills the
+WAL Oct-14 revenge chain: 13 suppressed re-entries); the time stop
+SUBTRACTS −14.31 vs stop-only (31.10 vs 45.41); combined +212.83.
+The time stop's standalone contribution turned negative in the second
+Codex round (PR #58, full-bar-coverage P1): time-stop exits now use
+the last fully-covered bar's close, so the 2h exits give back much of
+the stop's gain on this sample. The combined rules still beat
+stop-only by +10.73 gross (56.14 vs 45.41), and the cool-down carries
+that margin. The cool-down and time stop interact (not additive):
+once the cool-down suppresses re-entries, fewer positions remain to
+be time-stopped.
+
+The cool-down counts fell after the Codex future-leak fix (PR #58):
+a loss that resolves after a later position opens no longer
+suppresses it, so the cool-down suppresses 13 re-entries instead of
+25 and the all-rules totals fell from +94.32/+78.61 to +75.35/+58.44
+(2%) and +84.42/+67.78 to +79.59/+62.69 (3%). The old totals were
+flattered by lookahead; the new ones are the honest ones. After the
+second Codex round (PR #58, full-bar-coverage P1): the time-stop
+exits moved to the last fully-covered bar's close, so all-rules fell
+again +75.35/+58.44 to +56.14/+39.24 (2%) and +79.59/+62.69 to
++60.24/+43.34 (3%), and the 2% stop + time stop row fell +49.78 to
++31.10. The old totals were flattered by post-cutoff bar values; the
+new ones are the honest ones.
 
 Lab replay reconciliation (portfolio-realizable, `RiskPolicy.v1`):
 
@@ -293,24 +312,32 @@ the tested levels {1, 2, 3, 5, 8}%).
 
 | arm | variant | real gross | placebo median | placebo p95 | real percentile | verdict |
 |---|---|---|---|---|---|---|
-| random entry times | all rules, 2% stop | +94.32 | −0.29 | +61.60 | 98.2 | beats p95 |
+| random entry times | all rules, 2% stop | +56.14 | +0.94 | +58.92 | 94.8 | inside placebo |
 | random entry times | 2% stop only | +45.41 | −0.28 | +68.76 | 88.6 | inside placebo |
-| random stops | all rules, 2% stop | +94.32 | +70.35 | +89.85 | 98.2 | beats p95 |
+| random stops | all rules, 2% stop | +56.14 | +44.29 | +62.76 | 82.4 | inside placebo |
 | random stops | 2% stop only | +45.41 | −6.33 | +35.70 | 98.4 | beats p95 |
 
-The verdict is mixed, stated plainly. The combined rules pass: random
-entries with the same full rules center near zero (median −0.37) and
-only 9 of 500 runs beat +94.32; random stops with the same rules reach
-+94.32 or better in only 9 of 500 runs. But the 2% stop alone does NOT
-beat the 95th percentile against random entry times (88.6th
-percentile; 57 of 500 random-entry runs did better, best +314.44): in
-this regime, tight-stop shorts profited at random entries too, so the
-stop-alone profit is partly a regime effect. Two readings follow.
-First, the stop LEVEL is better than a random level from the tested
-set (98.4th percentile against random stops). Second, most of the
-all-rules profit comes from the cool-down + time stop, not the stop
-level: with those two rules, every random-stop run was positive (min
-+35.59, median +70.74) — the 2% stop adds the margin from ~70 to ~95.
+The verdict is mixed, stated plainly — and weaker than before the
+Codex fixes (PR #58). After the second Codex round the combined
+rules beat p95 against NEITHER placebo: random entries 94.8th
+percentile (median +0.94, 26 of 500 runs beat +56.14) and random
+stops 82.4th percentile (median +44.29, 88 of 500 runs beat
++56.14). The 2% stop alone does NOT beat the 95th percentile
+against random entry times (88.6th percentile; 57 of 500
+random-entry runs did better, best +314.44): in this regime,
+tight-stop shorts profited at random entries too, so the stop-alone
+profit is partly a regime effect. Two readings follow. First, the
+stop LEVEL is better than a random level from the tested set (98.4th
+percentile against random stops). Second, most of the all-rules
+profit comes from the cool-down + time stop, not the stop level:
+with those two rules, nearly every random-stop run was positive (min
+−1.78, median +44.29) — the 2% stop adds the margin from ~44 to
+~56. The random-stop arm is the binding constraint, and after the
+second round the entry-time arm joins it below the bar: with the
+lookahead removed, the rules' edge over a random stop choice AND
+over random entry times is no longer proven at the 95% bar. The
+backtest verdict (profitable in every sizing and calibration) stands;
+the placebo claim does not extend to 95% significance.
 A pure permutation of per-position outcome P&Ls was not run: the sum
 is invariant under permutation, so it cannot test anything; the
 entry-time arm is the permutation placebo that preserves the structure
@@ -325,18 +352,19 @@ report `backend/tests/fixtures/lbank-postmortem/caps_2026-12-09.json`.
 | baseline (no rules) | −13.67 | −19.56 | 0 | 0 | 0 | 130.44 | 26.89 (17.09%) |
 | 2% stop | +17.62 | +11.45 | 35 | 0 | 0 | 161.45 | 9.69 (6.28%) |
 | 3% stop | +19.99 | +13.74 | 21 | 0 | 0 | 163.74 | 10.08 (6.42%) |
-| all rules, 2% stop | +30.60 | +25.51 | 8 | 26 | 25 | 175.51 | 3.10 (2.01%) |
-| all rules, 3% stop | +29.15 | +23.78 | 3 | 31 | 18 | 173.78 | 2.53 (1.66%) |
+| all rules, 2% stop | +18.83 | +13.44 | 17 | 27 | 15 | 163.44 | 6.51 (4.26%) |
+| all rules, 3% stop | +22.51 | +17.10 | 5 | 32 | 15 | 167.10 | 5.74 (3.76%) |
 
 Two readings. First, the verdict holds at Has's size: all-rules 2%
-turns $150 into $175.51 (+17.0%) with a 2.01% max drawdown, against
+turns $150 into $163.44 (+9.0%) with a 4.26% max drawdown, against
 $130.44 (−13.0%) and a 17.09% drawdown with no rules. Second, sizing
 changes the 2%-vs-3% ranking slightly: under compounding the 3% stop
 edges out the 2% stop (+19.99 vs +17.62 gross), while in executed
 size the 2% stop wins (+45.41 vs +33.27) — early wins compound into
 bigger later positions, so the ranking is size-dependent and neither
-stop is dominant. All-rules 2% still beats all-rules 3% in both
-sizings.
+stop is dominant. After the Codex future-leak fix (PR #58) the
+all-rules ranking flipped: 3% now beats 2% in both sizings
+(executed +60.24 vs +56.14, sized +22.51 vs +18.83).
 
 **LBank venue calibration (2026-12-09) — the numbers for LBank
 futures perp USDT.** The locked totals above fill stops at the stop
@@ -363,8 +391,8 @@ Executed size (gross / net, fees in the net):
 | baseline (no rules) | −156.69 / −176.74 | −156.69 / −176.74 | 0.00 |
 | 2% stop | +45.41 / +25.36 | +30.83 / +10.91 | −14.57 |
 | 3% stop | +33.27 / +13.23 | +27.94 / +8.01 | −5.33 |
-| all rules, 2% stop | +94.32 / +78.61 | +88.92 / +73.27 | −5.40 |
-| all rules, 3% stop | +84.42 / +67.78 | +79.46 / +62.88 | −4.96 |
+| all rules, 2% stop | +56.14 / +39.24 | +42.11 / +25.24 | −14.04 |
+| all rules, 3% stop | +60.24 / +43.34 | +55.03 / +38.17 | −5.22 |
 
 (Deltas are from the unrounded totals; the rounded columns differ
 by up to 1 cent.)
@@ -376,33 +404,30 @@ Sized ($150, 25% of current equity, compounding):
 | baseline (no rules) | −13.67 / −19.56 (130.44) | −13.67 / −19.56 (130.44) | 0.00 |
 | 2% stop | +17.62 / +11.45 (161.45) | +11.85 / +5.80 (155.80) | −5.77 |
 | 3% stop | +19.99 / +13.74 (163.74) | +18.98 / +12.77 (162.77) | −1.01 |
-| all rules, 2% stop | +30.60 / +25.51 (175.51) | +27.84 / +22.78 (172.78) | −2.76 |
-| all rules, 3% stop | +29.15 / +23.78 (173.78) | +28.02 / +22.67 (172.67) | −1.13 |
+| all rules, 2% stop | +18.83 / +13.44 (163.44) | +12.98 / +7.66 (157.66) | −5.85 |
+| all rules, 3% stop | +22.51 / +17.10 (167.10) | +21.25 / +15.87 (165.87) | −1.26 |
 
 The verdict does NOT change: all-rules 2% stays profitable in both
-sizings (executed +88.92/+73.27, sized +27.84/+22.78, equity
-$172.78, max drawdown $3.44 / 2.23%), and it stays above the generic
-worst cell (executed +79.37, sized +25.83). What changes is the
+sizings (executed +42.11/+25.24, sized +12.98/+7.66, equity
+$157.66, max drawdown $7.34 / 4.81%), and it stays above the generic
+worst cell (executed +34.70, sized +11.68). What changes is the
 margin, and one ranking. The stop alone takes the biggest hit
 (executed −14.57 gross, net +25.36 → +10.91): 35 stops each pay the
 full spread on both legs, and the decomposition reconciles to the
 cent — entry spread $6.49, stop-fill spread $6.62, depth walk $1.34,
-tick rounding $0.13. (The printed components sum 1¢ off the delta —
-14.58 vs 14.57, and 5.39 vs 5.40 on all-rules — because each component
-is rounded independently for display; the unrounded totals reconcile
-exactly. Audit 2026-12-09, cosmetic.) The spread is the story, not depth: the walk
-is $1.34 of the $14.57. All-rules costs less (−5.40) because the
-cool-down suppresses most stops (8 stops, 26 time stops): entry
-spread $2.45, stop-fill spread $0.69, walk $0.09, time-stop fill
-$2.15, rounding $0.01 — the time-stop fill is the biggest single
-piece there, and it is a cost the generic grid did NOT charge
+tick rounding $0.13. The spread is the story, not depth: the walk
+is $1.34 of the $14.57. All-rules costs more (−14.04) because the
+cool-down suppresses fewer stops (17 stops, 27 time stops): entry
+spread $6.58, stop-fill spread $4.86, walk $0.31, time-stop fill
+$2.20, rounding $0.09 — the entry spread is the biggest single
+piece, and the time-stop fill is a cost the generic grid did NOT charge
 (time-stop fills were free in the old grid). And the sized 2%-vs-3%
-ranking becomes a dead heat: all-rules 2% +27.84/+22.78 vs all-rules
-3% +28.02/+22.67 — gross differs by $0.18, net by $0.11. On
-executed size 2% still wins clearly (+88.92 vs +79.46). So under
+ranking now favours 3%: all-rules 2% +12.98/+7.66 vs all-rules
+3% +21.25/+15.87 — gross differs by $8.27, net by $8.21. On
+executed size 3% also wins (+55.03 vs +42.11). So under
 LBank friction the choice between 2% and 3% on the $150 account is
-not decided by this sample; the 2% stop's edge is a large-notional
-effect. The baseline is untouched by the calibration (no modeled
+now decided in favour of 3% by this sample; the 2% stop's edge was
+a large-notional effect inflated by the cool-down lookahead. The baseline is untouched by the calibration (no modeled
 exits, fees actual), and the stop counts, time-stop counts,
 suppressions and liquidations are identical to the locked run in
 every variant — the calibration prices fills, it does not change
@@ -428,48 +453,55 @@ counted as 0).
 
 | variant (sized) | gross | net | caps-suppressed | by reason |
 |---|---|---|---|---|
-| all-rules 2% + caps, every grid cell | +30.60 | +25.51 | 0 | — |
+| all-rules 2% + caps, coin 1.0% | +18.83 | +13.44 | 0 | — |
+| all-rules 2% + caps, coin 2.0% | +18.83 | +13.44 | 0 | — |
 | stop 2% + caps 5%/2% | +20.26 | +14.30 | 4 | coin 4 |
-| baseline + caps 5%/2% | +14.71 | +9.33 | 15 | coin 15 |
-| baseline, day cap only 5% | +6.98 | +1.25 | 9 | day 9 |
-| baseline, coin cap only 2% | +14.71 | +9.33 | 15 | coin 15 |
+| baseline + caps 5%/2% | +2.34 | −3.27 | 9 | day 2 + coin 7 |
+| baseline, day cap only 5% | +1.02 | −4.68 | 7 | day 7 |
+| baseline, coin cap only 2% | −2.64 | −8.24 | 7 | coin 7 |
 
-The caps add NOTHING to all-rules 2%: zero suppressions at every
-tested level, because the stop + cool-down + time stop already keep
-the worst all-rules day at −$0.93 and the worst coin-day at −$1.33,
-below even the tightest caps ($3.00 day / $1.50 coin at $150). That
-null result is the finding, not a failure to tune — the levels were
-not adjusted to manufacture an improvement. The caps are a safety net
-for weaker rule sets, not an enhancer of the good one: on the baseline
-they alone turn −19.56 net into +9.33, and on stop-2% alone they add
-+2.85 net. The per-coin cap does nearly all the work (losses
-concentrate in one coin per day — WAL on Oct 14, KAS/4USDT on Sep 18),
-so the day cap only fires at the tightest level or on its own. The
-headline defaults stay 5% day / 2% coin: no level in the grid changes
-the all-rules result, so the choice is a risk preference, not a fit.
+The caps add nothing to all-rules 2% in any grid cell — and that
+null result is now the honest one. The 3 firings the grid showed
+after the first Codex round were themselves an artefact: the
+cap-ledger check counted losses that had not resolved yet when the
+suppressed positions opened (second Codex round, PR #58, Bht1m).
+Once the ledger is restricted to outcomes resolved by open time,
+the tightest coin cap (1.0% of $150 = $1.50 per coin-day) never
+reaches its threshold on this variant, and the day cap never fires
+either. The caps are a safety net for weaker rule sets, not an
+enhancer of the good one: on the baseline they alone lift −19.56
+net to −3.27 (9 suppressions), and on stop-2% alone they add +2.85
+net (4 coin-cap firings). On the baseline the per-day cap now
+recovers more than the per-coin cap (day-only −4.68 vs coin-only
+−8.24) — the old reading (coin cap does nearly all the work) was
+the same lookahead: the coin cap's extra firings were triggered by
+same-coin losses that resolve late, mostly after the re-entries
+they would have blocked. The headline defaults stay 5% day / 2%
+coin: no level in the grid changes the all-rules result, so the
+choice is a risk preference, not a fit.
 
 **Time-stop horizon, one line (2026-12-09).** Dropping the 2h time
-stop entirely gives all-rules 2% +100.26 gross executed (+33.76
-sized) vs +94.32 (+30.60) with it — the 2h stop costs ~$6 gross but
-halves the sized max drawdown ($3.10 vs $5.03). The 2h rule stays
-LOCKED. The 72h figure is the PUMP LOOKBACK (§6), not a hold time;
+stop entirely gives all-rules 2% +77.06 gross executed (+23.05
+sized) vs +56.14 (+18.83) with it — the 2h stop costs ~$20.92 gross
+executed (~$4.22 sized) but cuts the sized max drawdown from $8.78
+to $6.51. The 2h rule stays LOCKED. The 72h figure is the PUMP LOOKBACK (§6), not a hold time;
 no 24h/72h hold was tested and none is proposed.
 
 ### 2.6 Perturbation check (2026-12-09)
 
-All-rules bundle (base 2% stop / 2h hold, +94.32):
+All-rules bundle (base 2% stop / 2h hold, +56.14):
 
 | perturbation | total |
 |---|---|
-| stop 1.5% (−25%) | +86.78 |
-| stop 2.5% (+25%) | +87.77 |
-| hold 90 min (−25%) | +61.42 |
-| hold 150 min (+25%) | +100.33 |
+| stop 1.5% (−25%) | +53.47 |
+| stop 2.5% (+25%) | +64.20 |
+| hold 90 min (−25%) | +43.03 |
+| hold 150 min (+25%) | +79.36 |
 
 The verdict (the rules turn the period profitable) holds in both
 directions for both parameters and degrades gradually. The hold
 asymmetry is informative: a 90-minute hold cuts winners short
-(27 time stops vs 17 at 150 min), so 2h sits near the sweet spot.
+(33 time stops vs 20 at 150 min), so 2h sits near the sweet spot.
 The cool-down durations were not perturbed: the 4h liquidation
 cool-down covers the observed 3.5h revenge cluster, and 3h/5h (±25%)
 both still cover it, so the verdict is insensitive by construction.
@@ -541,11 +573,11 @@ cost. The old grid stays as the stress case.
 |---|---|---|---|
 | stop 2%, executed | +45.41 / +25.36 | +28.30 / +8.26 | +11.20 / −8.84 |
 | stop 2%, sized | +17.62 / +11.45 | +12.54 / +6.47 | +7.62 / +1.62 |
-| all-rules 2%, executed | +94.32 / +78.61 | +86.85 / +71.14 | +79.37 / +63.66 |
-| all-rules 2%, sized | +30.60 / +25.51 | +28.20 / +23.14 | +25.83 / +20.80 |
+| all-rules 2%, executed | +56.14 / +39.24 | +45.42 / +28.52 | +34.70 / +17.79 |
+| all-rules 2%, sized | +18.83 / +13.44 | +15.22 / +9.89 | +11.68 / +6.40 |
 
-The all-rules verdict survives even the worst cell (+79.37 gross
-executed, +25.83 sized — friction costs ~16% of gross). The stop
+The all-rules verdict survives even the worst cell (+34.70 gross
+executed, +11.68 sized — friction costs ~38% of gross). The stop
 alone does not: at the worst cell it is net-negative executed
 (−8.84) and barely positive sized (+1.62). At the mid-range
 (10 bps + 0.25%) the stop alone keeps +28.30 / +8.26 executed.
@@ -616,9 +648,8 @@ venue evidence behind them.
   +0.000744, 4USDT +0.000481, POWER +0.000451. The central case
   models funding as 0 and the sensitivity is reported separately:
   at today's rates with exact 4h-timestamp crossing, all-rules 2%
-  funding is +$0.03 executed (+$0.02 sized) — shorts mostly
-  RECEIVE, since most rates are positive — and the baseline is
-  +$0.68 executed (+$0.12 sized). ZETA is the only material case:
+  funding is −$0.04 executed (−$0.01 sized) — effectively zero —
+  and the baseline is +$0.68 executed (+$0.12 sized). ZETA is the only material case:
   one $212 position, and even if its −48 bps rate persisted
   through a funding timestamp it costs ~$1.01 executed (~$0.18
   sized). Funding does not move any verdict.
@@ -630,37 +661,37 @@ One modelling difference from the generic grid, stated plainly:
 the generic grid charged time-stop exits 0, while the LBank
 calibration charges them the same ask-side fill cost (spread +
 walk) as a stop exit — a live market close of a short pays the
-ask. That is $2.15 of the all-rules 2% executed delta and $2.29
+ask. That is $2.20 of the all-rules 2% executed delta and $2.34
 of the all-rules 3% delta. The calibrated all-rules totals
-(+88.92 / +79.46 executed) still sit ABOVE the generic worst
-cell (+79.37 / +70.33) even while charging a cost the generic
+(+42.11 / +55.03 executed) still sit ABOVE the generic worst
+cell (+34.70 / +45.10) even while charging a cost the generic
 grid did not have.
 
 **Stop hunts.** Of the 35 stops in stop-2%, 11 fired on a wick that
 ran less than 0.1% past the stop (31%), 18 less than 0.25% (51%);
-median exceedance 0.21%, max 2.92%. In all-rules 2% (8 stops), 4 of
-8 are under 0.1%. Two confirmation rules were tested. A 0.1%
+median exceedance 0.21%, max 2.92%. In all-rules 2% (17 stops), 5 of
+17 are under 0.1%. Two confirmation rules were tested. A 0.1%
 trigger buffer (stop fires only when the high exceeds the stop by
 0.1%, fill at the buffered level) SUBTRACTS profit — stop-2%
-+45.41 → +43.93, all-rules +94.32 → +90.16 — so the marginal
++45.41 → +43.93, all-rules +56.14 → +54.78 — so the marginal
 touches were mostly real adverse moves that continued, not hunts
 that reverse. A close-beyond rule (stop fires only when a bar
 CLOSES beyond the stop, fill at the close) is a harsh stress, not
 the expected fill model: stop-2% falls to +22.44 / +2.40 net
-(stopped 35 → 28), while all-rules barely moves (+92.98, stopped
-8 → 5, suppressed 25 → 22) because the cool-down + time stop
+(stopped 35 → 28), while all-rules barely moves (+57.39, stopped
+17 → 11, suppressed 15 → 15) because the cool-down + time stop
 already remove most stop-dependence. The realistic fill model is
 touch + slippage (the grid above); close-beyond bounds the bad case.
 
 **Price noise.** All proxy bars shifted ±0.1% / ±0.25% (entry fixed:
 it is the real fill), stop-2% and all-rules-2%, both sizings. The
-verdict holds in every cell. All-rules 2% executed ranges +77.85
-(+0.25% shift) to +100.26 (−0.25%), base +94.32; sized +27.74 to
-+32.85, base +30.60. Stop-2% executed ranges +45.28 to +59.94,
+verdict holds in every cell. All-rules 2% executed ranges +38.50
+(+0.25% shift) to +70.84 (−0.25%), base +56.14; sized +15.31 to
++24.49, base +18.83. Stop-2% executed ranges +45.28 to +59.94,
 base +45.41 — the +0.25% shift is nearly flat (+45.28) because a
 stopped position loses the fixed 2% either way; the −0.25% shift
 avoids stops and adds profit. A few small numbers do not flip the
-result; the worst noise case costs all-rules ~$16 gross executed.
+result; the worst noise case costs all-rules ~$18 gross executed.
 
 **Late liquidation — known gap, threshold NOT changed.** The 6
 forced events, theoretical 100/leverage threshold vs quantity-
@@ -940,18 +971,21 @@ here so the dataset work is not lost:
 
 ## 7. Open items
 
-- **Placebo run — RUN 2026-12-09, mixed verdict.** 500 runs per arm
-  per variant (seed 20261209; `scripts/run_lbank_placebo.py`; report
+- **Placebo run — RUN 2026-12-09, mixed verdict (no all-rules arm
+  beats p95 after the second Codex round).** 500 runs per arm per
+  variant (seed 20261209; `scripts/run_lbank_placebo.py`; report
   `backend/tests/fixtures/lbank-postmortem/placebo_2026-12-09.json`).
-  All-rules +94.32 beats the 95th percentile in both arms (98.2 vs
-  random entries, 98.2 vs random stops). Stop-2pct alone +45.41 beats
-  p95 vs random stops (98.4) but NOT vs random entry times (88.6th
-  percentile; best random-entry run +314.44). The cool-down + time stop
-  carry most of the all-rules profit (random-stop median +70.35, min
-  +35.59). The stop-alone result is therefore not proven better than
-  chance at the 95% bar against random entries — a limit on the claim,
-  not on the combined rules. Re-run with a fresh seed before any
-  promotion claim; the small-placebo test
+  All-rules +56.14 beats the 95th percentile against NEITHER
+  placebo: random entries 94.8 (median +0.94, 26 of 500 runs beat
+  the real total) and random stops 82.4 (median +44.29, 88 of 500
+  runs beat the real total). Stop-2pct alone +45.41 beats p95 vs
+  random stops (98.4) but NOT vs random entry times (88.6th
+  percentile; best random-entry run +314.44). The cool-down + time
+  stop carry most of the all-rules profit (random-stop median
+  +44.29, min −1.78). The combined rules are therefore not proven
+  better than chance at the 95% bar against either placebo — a limit
+  on the claim, not just on the stop alone. Re-run with a fresh seed
+  before any promotion claim; the small-placebo test
   (`backend/tests/test_lbank_placebo.py`) pins the median comparison.
   **Re-run 2026-12-09 with the audit-fixed placebo code** (same seed
   20261209; `forced=False` on shifted positions, rejection sampling
@@ -967,31 +1001,61 @@ here so the dataset work is not lost:
   p95 +90.64 → +89.85, percentile 98.6 → 98.2, runs at/above real
   7 → 9 — because the real total fell (+95.18 → +94.32) and the
   random-stop samples shift with it. Percentiles are now 98.2 /
-  88.6 / 98.2 / 98.4; the verdict stays MIXED.
-- **Per-day loss caps — DONE 2026-12-09 (null on the headline
-  variant).** Per-day 5% and per-coin-per-day 2% of current equity
-  (`core/loss_caps.py`, `loss_caps_v1`; live path
-  `LOSS_CAP_ACTIVE`; replay `loss_caps=True`). Grid per-day
-  2%/5%/10% × per-coin 1%/2% on all-rules 2% (sized): zero
-  suppressions at every cell — the caps add nothing beyond the
-  cool-down + time stop on this dataset, and the levels were not
-  tuned to manufacture an improvement. The caps are a safety net
-  for weaker rule sets: baseline alone −19.56 → +9.33 net sized,
-  stop-2% alone +11.45 → +14.30. The per-coin cap does nearly all
-  the work. Headline defaults stay 5% day / 2% coin (a risk
+  88.6 / 98.2 / 98.4; the verdict stays MIXED. **Re-run 2026-12-09
+  after the Codex cool-down future-leak fix (PR #58)** (same seed
+  20261209): the real total fell further (+94.32 → +75.35) while the
+  random-stop distribution fell less (median +70.35 → +63.05, p95
+  +89.85 → +81.22), so the random-stop all-rules percentile drops
+  98.2 → 83.8 and the arm no longer beats p95 (runs at/above real
+  9 → 81). Entry-time all-rules percentile 98.2 → 96.8 (runs
+  at/above real 9 → 16; median −0.29 → −0.36). The stop-only arms
+  are unchanged (88.6 / 98.4). Percentiles are now 96.8 / 88.6 /
+  83.8 / 98.4; the verdict stays MIXED but weaker — the random-stop
+  arm is now the binding constraint. **Re-run 2026-12-09 after the
+  second Codex round (PR #58)** (same seed 20261209): the real total
+  fell again (+75.35 → +56.14) while the random-stop distribution
+  fell more (median +63.05 → +44.29, p95 +81.22 → +62.76), so the
+  random-stop all-rules percentile drops 83.8 → 82.4 (runs at/above
+  real 81 → 88); and the entry-time all-rules percentile drops
+  96.8 → 94.8 (runs at/above real 16 → 26; median −0.36 → +0.94,
+  p95 +61.60 → +58.92), so that arm no longer beats p95 either.
+  The stop-only arms are unchanged (88.6 / 98.4). Percentiles are
+  now 94.8 / 88.6 / 82.4 / 98.4; the verdict stays MIXED and is now
+  at its weakest — no all-rules arm beats p95. The backtest verdict
+  (profitable in every sizing and calibration) stands; the placebo
+  claim does not extend to 95% significance against either arm.
+- **Per-day loss caps — DONE 2026-12-09 (no firings on the headline
+  variant; the earlier 3 firings were a second lookahead).** Per-day
+  5% and per-coin-per-day 2% of current equity (`core/loss_caps.py`,
+  `loss_caps_v1`; live path `LOSS_CAP_ACTIVE`; replay `loss_caps=True`).
+  Grid per-day 2%/5%/10% × per-coin 1%/2% on all-rules 2% (sized):
+  0 firings in all 6 cells, total +18.83 gross / +13.44 net in every
+  cell. The 3 firings the grid showed after the first Codex round
+  were themselves lookahead (PR #58, Bht1m): the cap-ledger check
+  counted losses that had not resolved yet when the suppressed
+  positions opened; once the ledger is restricted to outcomes
+  resolved by open time, the tightest coin cap (1.0% = $1.50 per
+  coin-day) never reaches its threshold on this variant, and the day
+  cap never fires either. The caps are a safety net for weaker rule
+  sets: baseline alone −19.56 → −3.27 net sized (9 suppressions:
+  day 2 + coin 7), stop-2% alone +11.45 → +14.30 (4 coin-cap
+  firings). On the baseline the per-day cap now recovers more than
+  the per-coin cap (day-only −4.68 vs coin-only −8.24) — the old
+  reading (coin cap does nearly all the work) was the same
+  lookahead. Headline defaults stay 5% day / 2% coin (a risk
   preference, not a fit). Sized variant: $150, 25% of current
-  equity compounding — all-rules 2% +30.60 gross / +25.51 net,
-  equity $175.51, max drawdown 2.01% (§2.5).
+  equity compounding — all-rules 2% +18.83 gross / +13.44 net,
+  equity $163.44, max drawdown 4.26% (§2.5).
 - **Execution realism — DONE 2026-12-09; LBank venue calibration
   — DONE 2026-12-09.** Friction grid (spread 5/10/20 bps × stop
   slippage 0.1/0.25/0.5%), stop-hunt exceedances + confirmation
   rules, ±0.1%/±0.25% price noise, late-liquidation threshold check
   (`scripts/run_lbank_execution_realism.py`, §2.8). All-rules
-  survives the worst friction cell (+79.37 gross executed); the stop
+  survives the worst friction cell (+34.70 gross executed); the stop
   alone does not (net −8.84 at the extreme). Marginal touches were
   mostly real moves, not hunts (a 0.1% buffer subtracts profit). The
-  verdict holds under ±0.25% price noise (all-rules +77.85 to
-  +100.26). `would_liquidate`'s 100/leverage threshold is calibrated
+  verdict holds under ±0.25% price noise (all-rules +38.50 to
+  +70.84). `would_liquidate`'s 100/leverage threshold is calibrated
   for 8–11x (5 of 6 forced events within 0.5pp); the 50x WAL event
   is account-level liquidation, recorded as a known gap, threshold
   unchanged. The generic grid is now the stress case only: the
@@ -999,12 +1063,12 @@ here so the dataset work is not lost:
   `scripts/run_lbank_venue_calibration.py`, §2.5/§2.8) — measured
   per-symbol spreads (median 3.93 bps), 20-level ask books, price
   ticks, min order cost $5, max leverage 10–75x, funding rates,
-  taker fee 6 bps. Calibrated all-rules 2%: executed +88.92/+73.27,
-  sized +27.84/+22.78 (equity $172.78); stop-2% alone executed
+  taker fee 6 bps. Calibrated all-rules 2%: executed +42.11/+25.24,
+  sized +12.98/+7.66 (equity $157.66); stop-2% alone executed
   +30.83/+10.91. The verdict does not change; the sized 2%-vs-3%
-  ranking becomes a dead heat (+27.84 vs +28.02 gross). No
+  ranking now favours 3% (+12.98 vs +21.25 gross). No
   min-cost/min-volume violations, no depth-unfilled positions;
-  funding sensitivity +$0.03 executed (ZETA would cost ~$1.01 per crossed
+  funding sensitivity −$0.04 executed (ZETA would cost ~$1.01 per crossed
   funding timestamp; its actual hold crosses none, so $0.00 in the
   sensitivity).
 - **Pump lookback — VERIFIED, 72h KEPT 2026-12-09.** Pump-age
@@ -1028,7 +1092,13 @@ here so the dataset work is not lost:
   runners and `AMBIGUOUS` keep the 24h horizon; two-track
   accounting (`settlement_basis` early / matured / unlabeled) keeps
   24h coverage comparable. The live cool-down, liquidation
-  cool-down and loss-cap walk now fire same-day. **Headline move
+  cool-down and loss-cap walk now fire same-day. **Option A
+  extension (PR #58 second Codex round, Bht1W):** the settlement
+  worker settles price-terminal young signals — `STOP_FIRST`,
+  `TP1_THEN_STOP`, `TP2_FIRST`, `TP2_AFTER_TP1`, `LIQUIDATION` —
+  as soon as their event bar closes, before the 2h effective window
+  elapses, via a partial-window evaluator mode; `resolved_at` is
+  the event bar, not the poll time. **Headline move
   caused by the F4b side of this change, stated plainly:** making
   any `LIQUIDATION` row count as a loss for the per-day cool-down
   moved all-rules 2% from +95.18/+79.35 to +94.32/+78.61 executed
@@ -1044,6 +1114,100 @@ here so the dataset work is not lost:
   calibration); the pins, the tables in §2.5/§2.6/§2.8 and the
   placebo reference were re-verified and updated to the new values
   in the same change.
+- **Codex review fixes on PR #58 — DONE 2026-12-09 (6 findings,
+  all valid, all fixed).** `chatgpt-codex-connector[bot]` reviewed
+  the PR's new backtest code and found 6 defects, each verified
+  against the code before fixing: (1) the settled-outcomes read for
+  the live loss-cap walk was capped at 5,000 rows oldest-first, so
+  newer outcomes stopped affecting the caps once the table grew
+  past it — the LIMIT is removed; (2) the settlement worker only
+  picked up signals after the 2h effective window, so a stop hit at
+  30 minutes stayed invisible to cool-down/loss caps for up to 2h,
+  and `resolved_at` was the poll time (a loss near UTC midnight
+  landed on the next day) — the worker now fetches young signals
+  and settles price-terminal events (STOP_FIRST, TP1_THEN_STOP,
+  TP2_FIRST, TP2_AFTER_TP1, LIQUIDATION) as soon as their bar
+  closes via a partial-window evaluator mode, and `resolved_at` is
+  the event bar; (3) the live cool-down lookup was bounded to the
+  UTC day, so a liquidation resolved at 23:00 UTC lapsed at 01:00
+  UTC although its 4h cool-down runs to 03:00 — the lookup now
+  extends back by the cool-down; (4) the replay's cool-down history
+  leaked the future: an outcome resolved after a later position's
+  open suppressed it — rows resolved after the candidate time are
+  now excluded from `suppression_for`; (5) the placebo window guard
+  checked only the open- and close-containing bars, so a shifted
+  window could cross an interior gap and hide stop/liquidation
+  events — every 5-minute grid bar in the window must now be
+  present; (6) a `LIQUIDATION` outcome classified UNAVAILABLE in
+  the live outcome resolver (gross_r unset, tier UNAVAILABLE) —
+  it now classifies STOP at −1.0R. **Headline move caused by the
+  future-leak fix (4), stated plainly:** the old totals were
+  flattered by lookahead. All-rules 2% moved +94.32/+78.61 →
+  +75.35/+58.44 executed (+30.60/+25.51 → +22.12/+16.71 sized,
+  equity $175.51 → $166.71, max drawdown 2.01% → 3.90%); all-rules
+  3% +84.42/+67.78 → +79.59/+62.69 executed (+29.15/+23.78 →
+  +25.89/+20.46 sized). The 3% stop now leads 2% in both sizings
+  (executed +79.59 vs +75.35, sized +25.89 vs +22.12) and on the
+  LBank calibration (executed +74.38 vs +61.32, sized +24.61 vs
+  +16.15); the old sized dead heat is gone. The tight coin-day loss
+  cap (1.0%) was recorded here as firing 3 times on all-rules 2%
+  (+22.12 → +24.74) — that recording was itself lookahead: the
+  cap-ledger check counted losses not yet resolved when the
+  suppressed positions opened, and on the corrected ledger (second
+  Codex round, below) it fires 0 times. Generic
+  worst cell +79.37/+63.66 → +53.90/+36.99 executed. Placebo
+  percentiles 98.2 / 88.6 / 98.2 / 98.4 → 96.8 / 88.6 / 83.8 /
+  98.4: the random-stop all-rules arm no longer beats p95 (81 of
+  500 runs beat the real total), so the combined rules are no longer
+  proven better than chance at the 95% bar against random stops.
+  The verdict (profitable in every sizing and calibration) does not
+  change, but the placebo claim is weaker and the 2%-vs-3% ranking
+  flipped. No locked rule changes; 12 new regression tests.
+- **Codex review fixes on PR #58 — SECOND ROUND 2026-12-09
+  (4 findings, all valid, all fixed; 11 new regression tests).**
+  `chatgpt-codex-connector[bot]` reviewed the same PR again:
+  (1) `Bi8EF` — `LIQUIDATION` was missing from the early-settlement
+  allowlist, so a liquidation never settled early and its cool-down
+  started late — the allowlist now includes it (a direct gap in
+  the F4b change in this same PR); (2) `Bi8EJ` — deferred rows
+  starved the settlement batch: the batch cap counted deferred rows
+  against it, so a backlog of deferred rows could block all new
+  settlements — deferred rows no longer consume the batch budget;
+  (3) `Bi8EN` (P1) — the replay scan admitted bars past the exit
+  cutoff whole, so a time-stop exit could use a straddling bar's
+  post-cutoff values — only fully-covered bars are admitted now
+  (`timestamp + bar_ms <= window_end_ms`), in the scan and in
+  `window_bars`; (4) `Bi8EQ` — losing `TIME_STOP`s did not consume
+  the daily loss budget — `realized_return_pct` is now plumbed from
+  the evaluator through the live store read path and `pnl` in replay
+  history, and a `TIME_STOP` counts only when its realized return is
+  negative. Reconciliation also caught and fixed a second part of
+  the round-1 cool-down leak (`Bht1m`): the cap-check ledger in
+  `replay_sized_variant` was passed unfiltered to
+  `loss_caps_suppression_for`, so losses resolved after a candidate's
+  open suppressed it — the ledger is now filtered to
+  `resolved_at <= open_time` (the history filter inside
+  `suppression_for` covers both variants). **Headline move caused
+  by this round, stated plainly:** the P1 full-bar fix is the main
+  mover. All-rules 2% moved +75.35/+58.44 → +56.14/+39.24 executed
+  (+22.12/+16.71 → +18.83/+13.44 sized, equity $166.71 → $163.44,
+  max drawdown 3.90% → 4.26%); all-rules 3% +79.59/+62.69 →
+  +60.24/+43.34 executed (+25.89/+20.46 → +22.51/+17.10 sized).
+  The 3% stop still leads 2% in both sizings (executed +60.24 vs
+  +56.14, sized +22.51 vs +18.83) and on the LBank calibration
+  (executed +55.03 vs +42.11, sized +21.25 vs +12.98). The caps
+  grid is now a clean null on the headline variant: 0 firings in
+  all 6 cells (the 3 firings were the `Bht1m` lookahead); on the
+  baseline the day cap now recovers more than the coin cap (day-only
+  −4.68 vs coin-only −8.24 net), inverting the old attribution.
+  Generic worst cell +53.90/+36.99 → +34.70/+17.79 executed.
+  Placebo re-run (500 runs, seed 20261209): percentiles 96.8 / 88.6
+  / 83.8 / 98.4 → 94.8 / 88.6 / 82.4 / 98.4 — the entry-time
+  all-rules arm no longer beats p95 either (94.8; 26 of 500 runs beat
+  the real total), so no all-rules arm beats p95. The verdict
+  (profitable in every sizing and calibration) does not change; the
+  edge is smaller and the 2%-vs-3% ranking still favours 3%. No
+  locked rule changes.
 - **Live-events log — wired in 2026-12-09.** Has's standing
   instruction: record experiences and events and use them for the
   continuous improvement of the model. Log:

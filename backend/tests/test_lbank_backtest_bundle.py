@@ -89,10 +89,17 @@ def test_stop_counterfactuals_reproduce_postmortem() -> None:
 
 def test_perturbation_table_is_recomputed_not_hardcoded() -> None:
     """±25% perturbation of the all-rules bundle (base 2% stop / 2h hold,
-    +94.32): the table in docs/backtest-two-mode-design.md §2.6 used to
+    +56.14): the table in docs/backtest-two-mode-design.md §2.6 used to
     exist only in the doc — it was reproduced by monkeypatching the
     module global (audit 2026-12-09). replay_variant now takes a
-    max_hold_seconds parameter so the hold rows are a real call."""
+    max_hold_seconds parameter so the hold rows are a real call.
+
+    Values re-verified 2026-12-09 after the second Codex round
+    (PR #58): the full-bar-coverage fix (P1) stops the scan using a
+    straddling bar's post-cutoff values, so the time-stop exits move
+    to the last fully-covered bar's close and the base fell from
+    +75.35 to +56.14; every perturbation row moved with it.
+    """
     _rows, positions, klines = _load()
 
     def _all_rules(**overrides):
@@ -105,18 +112,18 @@ def test_perturbation_table_is_recomputed_not_hardcoded() -> None:
         kwargs.update(overrides)
         return replay_variant(positions, klines, **kwargs)
 
-    assert _all_rules()["total_pnl"] == pytest.approx(94.32, abs=0.01)
+    assert _all_rules()["total_pnl"] == pytest.approx(56.14, abs=0.01)
     assert _all_rules(stop_pct=1.5)["total_pnl"] == pytest.approx(
-        86.78, abs=0.01
+        53.47, abs=0.01
     )
     assert _all_rules(stop_pct=2.5)["total_pnl"] == pytest.approx(
-        87.77, abs=0.01
+        64.20, abs=0.01
     )
     assert _all_rules(max_hold_seconds=90 * 60)["total_pnl"] == pytest.approx(
-        61.42, abs=0.01
+        43.03, abs=0.01
     )
     assert _all_rules(max_hold_seconds=150 * 60)["total_pnl"] == pytest.approx(
-        100.33, abs=0.01
+        79.36, abs=0.01
     )
 
 
@@ -208,18 +215,18 @@ def test_cooldown_and_time_stop_add_attribution() -> None:
     _rows, positions, klines = _load()
     variants = replay_all_variants(positions, klines)
     assert variants["stop_2pct_cooldown"]["total_pnl"] == pytest.approx(
-        100.26, abs=0.01
+        77.06, abs=0.01
     )
     assert variants["stop_2pct_time_stop"]["total_pnl"] == pytest.approx(
-        49.78, abs=0.01
+        31.10, abs=0.01
     )
     assert variants["all_rules_2pct"]["total_pnl"] == pytest.approx(
-        94.32, abs=0.01
+        56.14, abs=0.01
     )
     assert variants["all_rules_3pct"]["total_pnl"] == pytest.approx(
-        84.42, abs=0.01
+        60.24, abs=0.01
     )
-    assert variants["all_rules_2pct"]["suppressed"] == 25
+    assert variants["all_rules_2pct"]["suppressed"] == 15
     assert variants["all_rules_2pct"]["liquidations"] == 0
 
 
@@ -294,7 +301,7 @@ def test_lab_replay_reconciles_with_scan(variant: str) -> None:
     # The scan totals themselves are the post-mortem acceptance numbers.
     assert bundle["build_report"]["scan_total_pnl"] == pytest.approx(
         {"baseline": -156.69, "stop_2pct": 45.41, "stop_3pct": 33.27,
-         "all_rules_2pct": 94.32}[variant],
+         "all_rules_2pct": 56.14}[variant],
         abs=0.01,
     )
 

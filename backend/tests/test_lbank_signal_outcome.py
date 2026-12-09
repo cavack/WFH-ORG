@@ -164,7 +164,7 @@ def test_missing_candle_is_recorded_as_incomplete_data():
     assert outcome["details"]["missing_candles"] == 1
 
 
-def _persist_signal(tmp_path, *, triggered_at=1_000):
+def _persist_signal(tmp_path, *, triggered_at=1_000, stop_loss=102.0, applied_leverage=None):
     db_path = tmp_path / "outcomes.db"
     migrate_test_database(db_path)
     db = DBAdapter(str(db_path))
@@ -180,16 +180,21 @@ def _persist_signal(tmp_path, *, triggered_at=1_000):
     )
     assert db.update_candidate_state(SYMBOL, "ARMED")
     ledger = LBankSignalLedger(db.db_path)
+    metrics = {
+        "exchange": "binance",
+        "mapped_symbol": SYMBOL,
+    }
+    if applied_leverage is not None:
+        metrics["applied_leverage"] = applied_leverage
     signal_id = ledger.persist_trigger(
         SYMBOL,
         "ARMED",
         score=90.0,
         trigger_metrics={
-            "exchange": "binance",
-            "mapped_symbol": SYMBOL,
+            **metrics,
             "position_setup": {
                 "entry_price": 100.0,
-                "stop_loss": 102.0,
+                "stop_loss": stop_loss,
                 "take_profit_1": 98.0,
                 "take_profit_2": 96.0,
             },
@@ -258,7 +263,12 @@ def test_outcome_rows_are_unique_observational_and_immutable(tmp_path):
             )
 
 
-def test_worker_only_fetches_mature_signal_and_appends_once(tmp_path):
+def test_worker_fetches_young_signal_but_appends_once(tmp_path):
+    # Codex review on PR #58: the worker now fetches young signals
+    # (at least one closed bar) to check for a terminal event, so the
+    # first fetch happens before the effective window elapses. The
+    # flat bars settle nothing; the outcome is appended exactly once
+    # at maturity and never fetched again.
     db = _persist_signal(tmp_path)
     store = LBankSignalOutcomeStore(db.db_path)
     fetched = []
@@ -275,11 +285,11 @@ def test_worker_only_fetches_mature_signal_and_appends_once(tmp_path):
     )
 
     assert asyncio.run(worker.settle_once(now=1_200)) == 0
-    assert fetched == []
+    assert fetched == [(1, 960_000, 1_140_000)]
     assert asyncio.run(worker.settle_once(now=1_241)) == 1
-    assert len(fetched) == 1
+    assert len(fetched) == 2
     assert asyncio.run(worker.settle_once(now=1_300)) == 0
-    assert len(fetched) == 1
+    assert len(fetched) == 2
 
 
 def test_worker_health_snapshot_tracks_successful_cycle(monkeypatch, tmp_path):
@@ -610,6 +620,53 @@ def test_settled_outcomes_with_details_returns_details_json(tmp_path):
     assert details["postmortem_rules"]["realized_return_pct"] == 0.0
 
 
+def test_settled_outcomes_with_details_returns_more_than_5000_rows(tmp_path):
+    # Codex review on PR #58: the old LIMIT 5000 (oldest first)
+    # silently dropped every outcome past the 5,000th, so the live
+    # loss-cap equity walk stopped seeing new outcomes. The read is
+    # untruncated: every settled outcome since inception is returned.
+    db = _persist_signal(tmp_path)
+    store = LBankSignalOutcomeStore(db.db_path)
+    # signal_id is unique per outcome row; distinct ids keep the
+    # insert valid while the plain connection leaves the ledger
+    # foreign key unenforced, as in the other direct-SQL tests here.
+    rows = [
+        (
+            index + 1,
+            SYMBOL,
+            "STOP_FIRST",
+            1_000 + index,
+            120,
+            "test",
+            1,
+            1,
+            "{}",
+            1,
+            None,
+            2_000 + index,
+        )
+        for index in range(5_001)
+    ]
+    with sqlite3.connect(db.db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO lbank_signal_outcomes (
+                signal_id, symbol, outcome_status, signal_triggered_at,
+                horizon_seconds, price_source, observed_candles,
+                expected_candles, details_json, observational_only,
+                trade_eligible, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+    returned = store.settled_outcomes_with_details()
+
+    assert len(returned) == 5_001
+    assert returned[0]["resolved_at"] == 2_000
+    assert returned[-1]["resolved_at"] == 2_000 + 5_000
+
+
 # Early settlement (decision 2026-12-09, Option A): terminal events settle
 # at their event time; runners and ambiguous outcomes wait for the 24h
 # horizon. The worker default is horizon 86_400 / max hold 7_200, so the
@@ -785,6 +842,146 @@ def test_worker_defers_decisive_tp2_until_full_horizon(tmp_path):
     assert details["settlement"] == {"basis": "matured"}
 
 
+# Young settlement (Codex review on PR #58): a price-terminal event
+# settles as soon as its bar closes, before the effective window
+# elapses; resolved_at is the event bar, not the poll time.
+
+
+def test_partial_window_settles_stop_first():
+    signal = _signal()
+    candles = _candles(signal, horizon_seconds=1_800)
+    _replace(
+        candles,
+        _observation_start(signal) + 10 * MINUTE_MS,
+        high=102.5,
+        low=99.5,
+    )
+    outcome = LBankSignalOutcomeEvaluator.evaluate(
+        signal,
+        candles,
+        max_hold_seconds=7_200,
+        allow_partial=True,
+    )
+
+    assert outcome["status"] == "STOP_FIRST"
+    assert outcome["first_stop_at"] == (
+        _observation_start(signal) + 10 * MINUTE_MS
+    ) // 1000
+    # Without the partial mode the same bars are incomplete data.
+    assert LBankSignalOutcomeEvaluator.evaluate(
+        signal,
+        candles,
+        max_hold_seconds=7_200,
+    )["status"] == "DATA_INCOMPLETE"
+
+
+def test_partial_window_without_hit_is_not_time_stop():
+    # A truncated bar list must never emit a premature time stop.
+    # The scan-level NO_HIT is recorded as NO_LEVEL_HIT_24H; the
+    # point is that no time-stop status appears before the window
+    # elapses.
+    signal = _signal()
+    candles = _candles(signal, horizon_seconds=1_800)
+    outcome = LBankSignalOutcomeEvaluator.evaluate(
+        signal,
+        candles,
+        max_hold_seconds=7_200,
+        allow_partial=True,
+    )
+
+    assert outcome["status"] == "NO_LEVEL_HIT_24H"
+
+
+def test_partial_window_with_interior_gap_is_incomplete():
+    signal = _signal()
+    candles = _candles(signal, horizon_seconds=1_800)
+    del candles[15]  # a gap inside the observed range
+    outcome = LBankSignalOutcomeEvaluator.evaluate(
+        signal,
+        candles,
+        max_hold_seconds=7_200,
+        allow_partial=True,
+    )
+
+    assert outcome["status"] == "DATA_INCOMPLETE"
+
+
+def test_worker_settles_young_stop_first_at_event_time(tmp_path):
+    db = _persist_signal(tmp_path)
+    store = LBankSignalOutcomeStore(db.db_path)
+    signal = store.pending_signals(mature_before=1_000_000)[0]
+    candles = _candles(signal, horizon_seconds=2_400)
+    _replace(
+        candles,
+        _observation_start(signal) + 30 * MINUTE_MS,
+        high=102.5,
+        low=99.5,
+    )
+
+    async def fetcher(_signal, _start_ms, _end_ms):
+        return candles
+
+    worker = LBankSignalSettlementWorker(store, fetcher)
+    settled = asyncio.run(worker.settle_once(now=1_000 + 40 * 60 + 1))
+
+    assert settled == 1
+    with sqlite3.connect(db.db_path) as conn:
+        row = conn.execute(
+            "SELECT outcome_status, resolved_at, details_json "
+            "FROM lbank_signal_outcomes"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == "STOP_FIRST"
+    assert row[1] == (_observation_start(signal) + 30 * MINUTE_MS) // 1000
+    assert json.loads(row[2])["settlement"] == {"basis": "early"}
+
+
+def test_worker_leaves_young_runner_pending(tmp_path):
+    db = _persist_signal(tmp_path)
+    store = LBankSignalOutcomeStore(db.db_path)
+    signal = store.pending_signals(mature_before=1_000_000)[0]
+
+    async def fetcher(_signal, _start_ms, _end_ms):
+        return _candles(signal, horizon_seconds=2_400)
+
+    worker = LBankSignalSettlementWorker(store, fetcher)
+    settled = asyncio.run(worker.settle_once(now=1_000 + 40 * 60 + 1))
+
+    assert settled == 0
+    assert _stored_row_count(db.db_path) == 0
+
+
+def test_worker_records_event_time_resolved_at(tmp_path):
+    # The existing early stop test settles at the 2h gate; resolved_at
+    # is the stop bar (minute 30), not the poll time (2h+).
+    db = _persist_signal(tmp_path)
+    store = LBankSignalOutcomeStore(db.db_path)
+    signal = store.pending_signals(mature_before=1_000_000)[0]
+    candles = _candles(signal)
+    _replace(
+        candles,
+        _observation_start(signal) + 30 * MINUTE_MS,
+        high=102.5,
+        low=99.5,
+    )
+
+    async def fetcher(_signal, _start_ms, _end_ms):
+        return candles
+
+    worker = LBankSignalSettlementWorker(store, fetcher)
+    settled = asyncio.run(
+        worker.settle_once(now=1_000 + 7_200 + 60 + 120 + 1)
+    )
+
+    assert settled == 1
+    with sqlite3.connect(db.db_path) as conn:
+        row = conn.execute(
+            "SELECT resolved_at FROM lbank_signal_outcomes"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == (_observation_start(signal) + 30 * MINUTE_MS) // 1000
+
+
 def _liquidation_signal(*, stop_loss, leverage):
     signal = _signal()
     signal["stop_loss"] = stop_loss
@@ -843,3 +1040,171 @@ def test_liquidation_writer_does_not_fire_within_the_leverage_cap():
 
     assert outcome["status"] == "TIME_STOP"
     assert outcome["details"]["postmortem_rules"]["would_liquidate"] is False
+
+
+def test_worker_settles_liquidation_early(tmp_path):
+    # Codex review on PR #58: the F4b override (TIME_STOP -> LIQUIDATION
+    # when would_liquidate) can only be observed at the window end, so
+    # without LIQUIDATION in EARLY_SETTLEMENT_STATUSES the liquidation
+    # waited for the 24h maturity gate. 50x -> 2% threshold; 3% stop, so
+    # a 2.9% adverse move never touches the stop but crosses it.
+    db = _persist_signal(tmp_path, stop_loss=103.0, applied_leverage=50.0)
+    store = LBankSignalOutcomeStore(db.db_path)
+    signal = store.pending_signals(mature_before=1_000_000)[0]
+    candles = _candles(signal)
+    _replace(
+        candles,
+        _observation_start(signal) + 30 * MINUTE_MS,
+        high=102.9,
+        low=99.5,
+    )
+
+    async def fetcher(_signal, _start_ms, _end_ms):
+        return candles
+
+    worker = LBankSignalSettlementWorker(store, fetcher)
+    settled = asyncio.run(
+        worker.settle_once(now=1_000 + 7_200 + 60 + 120 + 1)
+    )
+
+    assert settled == 1
+    status, details = _stored_status_and_details(db.db_path)
+    assert status == "LIQUIDATION"
+    assert details["settlement"] == {"basis": "early"}
+
+
+def test_worker_looks_past_deferred_batch(tmp_path):
+    # Codex review on PR #58: the oldest three eligible signals are all
+    # TP2 runners (deferred until maturity), so without the fetch loop
+    # the cycle settles nothing and the newer STOP_FIRST behind them
+    # waits until the older rows mature.
+    db_path = tmp_path / "outcomes.db"
+    migrate_test_database(db_path)
+    db = DBAdapter(str(db_path))
+    db.update_candidates(
+        {
+            symbol: {
+                "last_price": 100.0,
+                "quote_volume": 3_000_000.0,
+                "is_meme": False,
+                "scan_eligible": True,
+            }
+            for symbol in (
+                SYMBOL,
+                "OUTCOME2/USDT:USDT",
+                "OUTCOME3/USDT:USDT",
+                "OUTCOME4/USDT:USDT",
+            )
+        }
+    )
+    ledger = LBankSignalLedger(db.db_path)
+    ids = []
+    for symbol, triggered_at in (
+        (SYMBOL, 1_000),
+        ("OUTCOME2/USDT:USDT", 1_001),
+        ("OUTCOME3/USDT:USDT", 1_002),
+        ("OUTCOME4/USDT:USDT", 1_003),
+    ):
+        assert db.update_candidate_state(symbol, "ARMED")
+        ids.append(
+            ledger.persist_trigger(
+                symbol,
+                "ARMED",
+                score=90.0,
+                trigger_metrics={
+                    "exchange": "binance",
+                    "mapped_symbol": symbol,
+                    "position_setup": {
+                        "entry_price": 100.0,
+                        "stop_loss": 102.0,
+                        "take_profit_1": 98.0,
+                        "take_profit_2": 96.0,
+                    },
+                },
+                execution_suitability={
+                    "status": "MARGINAL",
+                    "observational_only": True,
+                    "trade_eligible": None,
+                },
+                metadata=strict_signal_metadata(
+                    analysis_observed_at=triggered_at
+                ),
+                triggered_at=triggered_at,
+            )
+        )
+    assert ids == [1, 2, 3, 4]
+    store = LBankSignalOutcomeStore(db.db_path)
+
+    def candles_for(signal):
+        candles = _candles(signal)
+        if signal["id"] == 4:
+            _replace(
+                candles,
+                _observation_start(signal) + 5 * MINUTE_MS,
+                high=102.5,
+                low=99.5,
+            )
+        else:
+            _replace(
+                candles,
+                _observation_start(signal) + 5 * MINUTE_MS,
+                high=100.5,
+                low=95.0,
+            )
+        return candles
+
+    async def fetcher(signal, _start_ms, _end_ms):
+        return candles_for(signal)
+
+    worker = LBankSignalSettlementWorker(store, fetcher)
+    settled = asyncio.run(
+        worker.settle_once(now=1_003 + 7_200 + 60 + 120 + 1)
+    )
+
+    assert settled == 1
+    with sqlite3.connect(db.db_path) as conn:
+        row = conn.execute(
+            "SELECT signal_id, outcome_status, details_json "
+            "FROM lbank_signal_outcomes"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == 4
+    assert row[1] == "STOP_FIRST"
+    assert json.loads(row[2])["settlement"] == {"basis": "early"}
+
+
+def test_recent_outcomes_carries_realized_return_pct(tmp_path):
+    # Codex review on PR #58 (losing time stops): the live cool-down
+    # needs the settled return to count a losing TIME_STOP against the
+    # per-day loss budget, so recent_outcomes surfaces it.
+    db = _persist_signal(tmp_path)
+    store = LBankSignalOutcomeStore(db.db_path)
+    signal = store.pending_signals(mature_before=1_000_000)[0]
+    candles = [
+        [timestamp, 100.0, 101.5, 100.5, 101.0, 1.0]
+        for timestamp in range(
+            _observation_start(signal) - MINUTE_MS,
+            _observation_start(signal) + 7_200 * 1000,
+            MINUTE_MS,
+        )
+    ]
+    outcome = LBankSignalOutcomeEvaluator.evaluate(
+        signal,
+        candles,
+        max_hold_seconds=7_200,
+    )
+    assert outcome["status"] == "TIME_STOP"
+    assert outcome["details"]["postmortem_rules"]["realized_return_pct"] == -1.0
+    assert store.append_outcome(
+        signal,
+        outcome,
+        source_exchange="binance",
+        source_mapped_symbol=SYMBOL,
+        resolved_at=2_000,
+    )
+
+    rows = store.recent_outcomes(since=0)
+
+    assert len(rows) == 1
+    assert rows[0]["outcome_status"] == "TIME_STOP"
+    assert rows[0]["realized_return_pct"] == -1.0

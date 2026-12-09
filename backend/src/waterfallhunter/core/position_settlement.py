@@ -49,6 +49,7 @@ def scan_short_position(
     end_ms: int,
     time_stop_ms: int | None = None,
     stop_trigger: str = "touch",
+    bar_ms: int | None = None,
 ) -> dict:
     """Scan closed bars for the first decisive short-side event.
 
@@ -61,6 +62,18 @@ def scan_short_position(
     (fill at the stop level). "close" fires only when a bar CLOSES beyond
     the stop (fill at that bar's close) - a confirmation rule for
     stop-hunt analysis. The live evaluator never passes it.
+
+    `bar_ms`, when given, is the width of one bar: a bar is scanned only
+    when it is fully covered by the window (its end at or before the
+    window end). Without it, a bar is admitted by its start, so a bar
+    that starts before the cutoff but ends after it is scanned whole —
+    its post-cutoff high/low/close can create a stop or liquidation, or
+    alter the time-stop P&L (Codex review on PR #58, P1). The replay
+    passes its 5-minute bar width because its time stop (open + 2h, with
+    a second-precision open) falls inside a bar; the live evaluator's
+    cutoffs are minute-aligned, so it passes its 1-minute width and the
+    rule changes nothing there. Callers that omit it keep the legacy
+    start-admission behaviour.
     """
     if stop_trigger not in {"touch", "close"}:
         raise ValueError(f"unknown stop_trigger: {stop_trigger!r}")
@@ -85,6 +98,11 @@ def scan_short_position(
     for row in bars or []:
         timestamp, high, low, close = int(row[0]), float(row[1]), float(row[2]), float(row[3])
         if timestamp < start_ms or timestamp >= window_end_ms:
+            continue
+        if bar_ms is not None and timestamp + int(bar_ms) > window_end_ms:
+            # Full-bar coverage (Codex review on PR #58, P1): a bar
+            # that straddles the cutoff is not scanned at all — its
+            # post-cutoff values are not yet known at the cutoff.
             continue
         last_close = close
         last_bar_ms = timestamp

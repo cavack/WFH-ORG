@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from waterfallhunter.core.lbank_placebo import (
+    _window_covered,
     percentile_rank,
     random_entry_positions,
     run_placebo,
@@ -131,9 +132,25 @@ def test_placebo_is_deterministic_for_a_fixed_seed() -> None:
     assert first["net_samples"] == second["net_samples"]
 
 
+def test_window_covered_rejects_interior_gap() -> None:
+    # Codex review on PR #58: the old guard checked only the open-
+    # and close-containing bars, so a shifted window could cross a
+    # missing interval in the middle and the replay would scan sparse
+    # bars without seeing the highs or lows that would have stopped
+    # or liquidated the position.
+    base_s = 1_700_000_100  # on the 5-minute grid
+    base_ms = base_s * 1000
+    full = {base_ms + index * 300_000 for index in range(13)}
+    assert _window_covered(full, base_s, base_s + 3_600) is True
+    gappy = set(full)
+    gappy.discard(base_ms + 6 * 300_000)
+    assert _window_covered(gappy, base_s, base_s + 3_600) is False
+    assert _window_covered(set(), base_s, base_s + 3_600) is False
+
+
 def test_real_beats_small_placebo_median_both_arms() -> None:
     positions, klines = _load()
-    for variant, real_gross in (("all_rules_2pct", 94.32), ("stop_2pct", 45.41)):
+    for variant, real_gross in (("all_rules_2pct", 56.14), ("stop_2pct", 45.41)):
         for arm in ("entry_time", "random_stop"):
             result = run_placebo(
                 positions, klines, variant=variant, runs=20, seed=SEED,
