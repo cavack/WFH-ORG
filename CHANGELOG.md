@@ -23,6 +23,9 @@ WaterfallHunter uses release-oriented entries. Git history remains the forensic 
 - Position calculator caps the structural stop at entry + 3% before the risk/TP math and re-enforces it after tick alignment.
 - Live entry-outcome resolution now applies the two-hour time stop, so a banked-TP1 runner reports `TP1_ONLY_TIME_STOP` instead of `TP1_ONLY_24H`; the outcome evaluator additionally rejects candles whose close lies outside [low, high] as invalid rows.
 
+### Fixed
+- Security dependency updates (required CI `dependency-audit` gate, which also fails on `main`): `ccxt` 4.5.74 → 4.5.87, `aiohttp` 3.14.3 → 3.14.4, `multidict` 6.7.1 → 6.9.1, `urllib3` 2.7.0 → 2.8.0, `certifi` → 2026.10.18 (backend and watchdog lockfiles), closing pip-audit findings PYSEC-2026-4367–4400 (aiohttp), PYSEC-2026-4244 (multidict), PYSEC-2026-4175–4177 (urllib3), PYSEC-2026-4320 (certifi). `ccxt` 4.5.87 is the minimal release whose pins admit the fixed versions (4.5.74 pinned certifi/multidict/urllib3 exactly); `yarl` 1.24.2 → 1.25.1 follows from the ccxt bump. Full backend suite re-verified against the new lockfile: 1,858 passed (same 2 pre-existing environment-only failures in `test_wfh_council_hooks.py`).
+
 ### Repository and operations
 - Added repository governance, support, conduct, and structured issue-reporting contracts.
 - Documented the separated GitHub Actions → Production SSH trust path and Production → GitHub authenticated HTTPS plus read-only SSH fallback.
