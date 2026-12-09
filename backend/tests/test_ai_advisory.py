@@ -1,5 +1,7 @@
 import asyncio
 
+import httpx
+
 from schema_test_support import migrate_test_database
 from waterfallhunter import main
 from waterfallhunter.core.ai_veto import AIVetoEngine
@@ -332,3 +334,250 @@ def test_stable_projection_restores_persisted_canonical_leverage_consistently() 
     assert current["leverage_advisory"]["leverage"] == 8
     assert metrics["leverage_advisory"]["leverage"] == 8
     assert metrics["applied_leverage"] == 8
+
+
+# --- Local Ollama advisory provider ---------------------------------------
+
+class _FakeHTTPResponse:
+    def __init__(self, status_code: int, payload: dict):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+def _ollama_chat_response(content: str, status_code: int = 200) -> _FakeHTTPResponse:
+    return _FakeHTTPResponse(
+        status_code,
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 123,
+            "model": "qwen2.5:0.5b",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+        },
+    )
+
+
+def _gemini_response(content: str, status_code: int = 200) -> _FakeHTTPResponse:
+    return _FakeHTTPResponse(
+        status_code,
+        {"candidates": [{"content": {"parts": [{"text": content}]}}]},
+    )
+
+
+def _install_fake_http(monkeypatch, handler):
+    """Replace httpx.AsyncClient with a fake that records every POST."""
+    calls: list[dict] = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            calls.append({"url": url, "json": json, "headers": headers})
+            return handler(url, json, headers)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    return calls
+
+
+def _ollama_engine(monkeypatch) -> AIVetoEngine:
+    engine = AIVetoEngine()
+    engine.api_key = None
+    engine.ai_provider = "ollama"
+    return engine
+
+
+def test_ollama_advisory_returns_valid_json_opinion(monkeypatch) -> None:
+    engine = _ollama_engine(monkeypatch)
+    content = '{"advice":"SHORT","confidence":81,"reasoning":"Evidence agrees."}'
+    calls = _install_fake_http(
+        monkeypatch,
+        lambda url, payload, headers: _ollama_chat_response(content),
+    )
+    packet = decision_packet()
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), packet)
+    )
+
+    assert packet["decision"] == "ENTRY_READY"
+    assert advisory["ai_status"] == "AVAILABLE"
+    assert advisory["ai_provider"] == "ollama"
+    assert advisory["ai_advice"] == "SHORT"
+    assert advisory["ai_confidence"] == 81
+    assert advisory["ai_reasoning"] == "Evidence agrees."
+    assert advisory["ai_model"] == "qwen2.5:0.5b"
+    assert advisory["observational_only"] is True
+    assert advisory["decision_mutated"] is False
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://ollama:11434/v1/chat/completions"
+    assert calls[0]["json"]["model"] == "qwen2.5:0.5b"
+    assert calls[0]["json"]["response_format"] == {"type": "json_object"}
+    assert "ENTRY_READY" in calls[0]["json"]["messages"][0]["content"]
+
+
+def test_ollama_advisory_invalid_json_is_unavailable(monkeypatch) -> None:
+    engine = _ollama_engine(monkeypatch)
+    _install_fake_http(
+        monkeypatch,
+        lambda url, payload, headers: _ollama_chat_response("not json at all"),
+    )
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_status"] == "UNAVAILABLE"
+    assert advisory["ai_provider"] == "none"
+    assert advisory["ai_advice"] == "UNAVAILABLE"
+    assert advisory["ai_confidence"] == 0
+
+
+def test_ollama_advisory_rejects_invalid_enum_and_confidence(monkeypatch) -> None:
+    engine = _ollama_engine(monkeypatch)
+    content = '{"advice":"SHORT_NOW","confidence":140,"reasoning":"invalid"}'
+    _install_fake_http(
+        monkeypatch,
+        lambda url, payload, headers: _ollama_chat_response(content),
+    )
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_status"] == "UNAVAILABLE"
+    assert advisory["ai_provider"] == "none"
+    assert advisory["ai_advice"] == "UNAVAILABLE"
+    assert advisory["ai_confidence"] == 0
+
+
+def test_ollama_advisory_connection_failure_is_unavailable(monkeypatch) -> None:
+    engine = _ollama_engine(monkeypatch)
+
+    def fail(url, payload, headers):
+        raise httpx.ConnectError("connection refused")
+
+    _install_fake_http(monkeypatch, fail)
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_status"] == "UNAVAILABLE"
+    assert advisory["ai_provider"] == "none"
+    assert advisory["ai_advice"] == "UNAVAILABLE"
+
+
+def test_ollama_advisory_timeout_is_unavailable(monkeypatch) -> None:
+    engine = _ollama_engine(monkeypatch)
+
+    def fail(url, payload, headers):
+        raise httpx.TimeoutException("timed out")
+
+    _install_fake_http(monkeypatch, fail)
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_status"] == "UNAVAILABLE"
+    assert advisory["ai_provider"] == "none"
+    assert advisory["ai_advice"] == "UNAVAILABLE"
+
+
+def test_ollama_advisory_http_error_is_unavailable(monkeypatch) -> None:
+    engine = _ollama_engine(monkeypatch)
+    _install_fake_http(
+        monkeypatch,
+        lambda url, payload, headers: _ollama_chat_response("{}", status_code=500),
+    )
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_status"] == "UNAVAILABLE"
+    assert advisory["ai_provider"] == "none"
+    assert advisory["ai_advice"] == "UNAVAILABLE"
+
+
+def _routing_handler(url, payload, headers):
+    if "generativelanguage.googleapis.com" in url:
+        return _gemini_response(
+            '{"advice":"NEUTRAL","confidence":40,"reasoning":"Gemini says neutral."}'
+        )
+    return _ollama_chat_response(
+        '{"advice":"SHORT","confidence":81,"reasoning":"Ollama says short."}'
+    )
+
+
+def test_advisory_precedence_auto_prefers_gemini_when_key_is_set(monkeypatch) -> None:
+    engine = AIVetoEngine()
+    engine.api_key = "test-gemini-key"
+    engine.ai_provider = "auto"
+    calls = _install_fake_http(monkeypatch, _routing_handler)
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_provider"] == "gemini"
+    assert advisory["ai_advice"] == "NEUTRAL"
+    assert advisory["ai_status"] == "AVAILABLE"
+    assert len(calls) == 1
+    assert "generativelanguage.googleapis.com" in calls[0]["url"]
+
+
+def test_advisory_precedence_auto_falls_back_to_ollama_without_key(monkeypatch) -> None:
+    engine = AIVetoEngine()
+    engine.api_key = None
+    engine.ai_provider = "auto"
+    calls = _install_fake_http(monkeypatch, _routing_handler)
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_provider"] == "ollama"
+    assert advisory["ai_advice"] == "SHORT"
+    assert advisory["ai_status"] == "AVAILABLE"
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://ollama:11434/v1/chat/completions"
+
+
+def test_advisory_precedence_forced_ollama_ignores_gemini_key(monkeypatch) -> None:
+    engine = AIVetoEngine()
+    engine.api_key = "test-gemini-key"
+    engine.ai_provider = "ollama"
+    calls = _install_fake_http(monkeypatch, _routing_handler)
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_provider"] == "ollama"
+    assert advisory["ai_advice"] == "SHORT"
+    assert advisory["ai_status"] == "AVAILABLE"
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://ollama:11434/v1/chat/completions"
+
+
+def test_advisory_precedence_forced_gemini_without_key_is_unavailable(monkeypatch) -> None:
+    engine = AIVetoEngine()
+    engine.api_key = None
+    engine.ai_provider = "gemini"
+    calls = _install_fake_http(monkeypatch, _routing_handler)
+    advisory = asyncio.run(
+        engine.advisory_for_decision("SXTUSDT", canonical_metrics(), decision_packet())
+    )
+
+    assert advisory["ai_status"] == "UNAVAILABLE"
+    assert advisory["ai_provider"] == "none"
+    assert advisory["ai_advice"] == "UNAVAILABLE"
+    assert calls == []

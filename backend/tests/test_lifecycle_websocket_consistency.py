@@ -569,6 +569,7 @@ def test_fuel_rich_uses_shared_market_evidence_pool_without_direct_subscription(
     direct_unsubscribed: list[tuple[str, str]] = []
     shared_subscribed: list[tuple[str, str]] = []
     shared_unsubscribed: list[tuple[str, str]] = []
+    liquidation_subscribed: list[tuple[str, str]] = []
 
     monkeypatch.setattr(
         main.validator.ws_manager,
@@ -594,6 +595,12 @@ def test_fuel_rich_uses_shared_market_evidence_pool_without_direct_subscription(
     )
     monkeypatch.setattr(
         main.validator.ws_manager,
+        "subscribe_liquidations",
+        lambda exchange, mapped: liquidation_subscribed.append((exchange, mapped)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        main.validator.ws_manager,
         "has_direct_evidence_subscription",
         lambda exchange, mapped: False,
         raising=False,
@@ -605,6 +612,9 @@ def test_fuel_rich_uses_shared_market_evidence_pool_without_direct_subscription(
     assert direct_unsubscribed == []
     assert shared_subscribed == [source]
     assert shared_unsubscribed == []
+    # FUEL-RICH subscribes liquidation evidence (shared Binance stream or a
+    # per-symbol stream) without any direct orderbook/ticker/trades stream.
+    assert liquidation_subscribed == [source]
 
 
 def test_shared_direct_shared_lifecycle_handoff_never_has_dual_logical_ownership(monkeypatch) -> None:
@@ -635,6 +645,7 @@ def test_shared_direct_shared_lifecycle_handoff_never_has_dual_logical_ownership
     monkeypatch.setattr(manager, "unsubscribe", unsubscribe)
     monkeypatch.setattr(manager, "subscribe_shared_evidence", subscribe_shared, raising=False)
     monkeypatch.setattr(manager, "unsubscribe_shared_evidence", unsubscribe_shared, raising=False)
+    monkeypatch.setattr(manager, "subscribe_liquidations", lambda *args: None, raising=False)
     monkeypatch.setattr(
         manager,
         "has_direct_evidence_subscription",
@@ -685,6 +696,7 @@ def test_fuel_rich_direct_fallback_is_not_restarted_on_resync(monkeypatch) -> No
         lambda exchange, mapped: shared_subscribed.append((exchange, mapped)) or True,
         raising=False,
     )
+    monkeypatch.setattr(manager, "subscribe_liquidations", lambda *args: None, raising=False)
 
     main._sync_websocket_evidence_subscription(source, source, state="FUEL-RICH")
 

@@ -415,6 +415,21 @@ install_nginx_site() {
   HOST_INTEGRATION_MUTATED=1
   install_nginx_tls_and_auth
   install -m 0644 "$source" "$available"
+  # The Prometheus proxy must point at the static IP Compose assigns the
+  # service (WFH_PROMETHEUS_IP, default 172.20.0.10). Resolve it from the
+  # rendered Compose config so an IP override cannot leave nginx proxying
+  # at the stale default while Prometheus moved.
+  local prometheus_ip
+  prometheus_ip="$(docker compose config --format json | python3 -c '
+import json, re, sys
+config = json.load(sys.stdin)
+ip = config.get("services", {}).get("prometheus", {}).get("networks", {}).get("application", {}).get("ipv4_address", "")
+if not re.fullmatch(r"(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(?:\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)){3}", ip):
+    raise SystemExit("resolved Prometheus static IP is missing or unsafe")
+print(ip)
+')" || fail "Prometheus static IP could not be resolved from Compose config"
+  sed -i "s|proxy_pass http://172.20.0.10:9090;|proxy_pass http://${prometheus_ip}:9090;|" "$available" \
+    || fail "Prometheus proxy_pass could not be aligned with the Compose static IP"
   ln -sfn "$available" "$enabled"
   nginx -t >/dev/null
   systemctl reload nginx
@@ -438,6 +453,13 @@ verify_public_edge() {
     || fail "public WaterfallHunter edge returned unexpected HTTP status: $http_status"
 }
 
+ensure_external_volumes() {
+  # ollama_data is declared external in docker-compose.yml: Compose never
+  # creates it, so a host without the volume fails at `docker compose up`.
+  # `docker volume create` is idempotent and keeps the pulled model.
+  docker volume create ollama_data >/dev/null || return 1
+}
+
 remove_release_containers_before_compose_handoff() {
   local alertmanager_volume container service
   for container in \
@@ -445,7 +467,8 @@ remove_release_containers_before_compose_handoff() {
     waterfall-frontend \
     waterfall-watchdog \
     waterfall-prometheus \
-    waterfall-grafana; do
+    waterfall-grafana \
+    ollama; do
     if docker inspect "$container" >/dev/null 2>&1; then
       log "removing fixed-name container before Compose handoff: ${container}"
       docker rm -f "$container" >/dev/null || return 1
@@ -803,6 +826,7 @@ rollback_previous_revision() {
   fi
 
   remove_release_containers_before_compose_handoff || return 1
+  ensure_external_volumes || return 1
   docker compose up -d --remove-orphans </dev/null || return 1
   wait_for_backend_endpoint /livez 20 3 || return 1
   wait_for_backend_endpoint /readyz 30 4 || return 1
@@ -958,6 +982,7 @@ docker compose run --rm --no-deps --interactive=false -T waterfall-backend \
 
 RUNTIME_REPLACED=1
 remove_release_containers_before_compose_handoff
+ensure_external_volumes || fail "external Ollama volume could not be created"
 docker compose up -d --remove-orphans --no-build </dev/null
 
 wait_for_backend_endpoint /livez 20 3 || fail "backend /livez did not become healthy"

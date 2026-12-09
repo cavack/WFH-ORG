@@ -104,6 +104,11 @@ class WebSocketManager:
         self.trade_history_limit = 500
         self.trade_ttl_seconds = 60.0
         self.live_liquidations: Dict[str, Dict[str, Any]] = {}
+        # Cumulative newly-ingested liquidation events per stream id. A
+        # subscribed-but-quiet stream reports a stable total (possibly 0),
+        # which is how a dead stream is distinguished from an empty window:
+        # the counter only moves while the stream delivers events.
+        self.liquidation_events_observed: Dict[str, int] = {}
         self.liquidation_window_seconds = LIQUIDATION_FLOW_FRESHNESS_SECONDS
         self.liquidation_retention_seconds = 120.0
         self.active_tasks: Dict[str, asyncio.Task] = {}
@@ -465,6 +470,7 @@ class WebSocketManager:
             if {"timestamp", "side", "notional_usd"} <= set(event)
         }
         iterable = rows if isinstance(rows, list) else [rows]
+        added = 0
         for row in iterable:
             event = self._normalized_liquidation(row)
             if event is None or event["timestamp"] < cutoff_ms:
@@ -476,11 +482,42 @@ class WebSocketManager:
                 continue
             seen.add(fingerprint)
             events.append(event)
+            added += 1
         events.sort(key=lambda item: int(item["timestamp"]))
         self.live_liquidations[stream_id] = {
             "events": events[-2000:],
             "updated_at": now,
         }
+        if added:
+            self.liquidation_events_observed[stream_id] = (
+                self.liquidation_events_observed.get(stream_id, 0) + added
+            )
+
+    def ingest_rest_liquidations(
+        self, ex_name: str, symbol: str, rows: Any, *, received_at: float | None = None
+    ) -> None:
+        """Ingest already-normalized REST liquidation rows (e.g. OKX).
+
+        Rows carry ``timestamp`` (ms), ``side`` (buy/sell) and
+        ``notional_usd``; they are converted to the CCXT-shaped fields
+        ``_ingest_liquidations`` normalizes from, so WS and REST events
+        share one store, one counter, and one freshness window.
+        """
+        iterable = rows if isinstance(rows, list) else [rows]
+        shaped = [
+            {
+                "timestamp": row.get("timestamp"),
+                "side": row.get("side"),
+                "quoteValue": row.get("notional_usd"),
+            }
+            for row in iterable
+            if isinstance(row, dict)
+        ]
+        self._ingest_liquidations(ex_name, symbol, shaped, received_at=received_at)
+
+    def liquidation_event_counts(self) -> Dict[str, int]:
+        """Return a copy of cumulative observed liquidation events per stream."""
+        return dict(self.liquidation_events_observed)
 
     @staticmethod
     def _shared_liquidation_watcher(exchange: Any):
@@ -619,12 +656,31 @@ class WebSocketManager:
                 current.append(event)
             elif self.liquidation_window_seconds <= age_seconds < self.liquidation_retention_seconds:
                 baseline.append(event)
+        baseline_total = sum(float(event["notional_usd"]) for event in baseline)
         if not current:
-            return None
+            # The stream is known (an entry exists) but the window is empty:
+            # report the quiet window instead of None so the cumulative
+            # count stays visible for the case it is meant to identify.
+            # "available" stays False, so the validator still treats the
+            # flow as absent and the OKX REST fallback still runs.
+            return {
+                "available": False,
+                "source_exchange": ex_name,
+                "mapped_symbol": symbol,
+                "observed_at": observed_now,
+                "long_liquidation_notional_1m": 0.0,
+                "short_liquidation_notional_1m": 0.0,
+                "liquidation_velocity_usd_per_min": 0.0,
+                "burst_ratio": 1.0,
+                "sample_count_1m": 0,
+                "baseline_notional_1m": round(baseline_total, 6),
+                "events_observed_total": self.liquidation_events_observed.get(
+                    f"{ex_name}:{symbol}", 0
+                ),
+            }
         long_notional = sum(float(event["notional_usd"]) for event in current if event["side"] == "sell")
         short_notional = sum(float(event["notional_usd"]) for event in current if event["side"] == "buy")
         current_total = long_notional + short_notional
-        baseline_total = sum(float(event["notional_usd"]) for event in baseline)
         burst_ratio = current_total / baseline_total if baseline_total > 0 else 1.0
         latest_timestamp = max(int(event["timestamp"]) for event in current)
         return {
@@ -638,6 +694,12 @@ class WebSocketManager:
             "burst_ratio": round(burst_ratio, 6),
             "sample_count_1m": len(current),
             "baseline_notional_1m": round(baseline_total, 6),
+            # Cumulative events ever observed on this stream. A live but
+            # quiet stream reports its running total here, so an empty
+            # 60s window is distinguishable from a stream that never fired.
+            "events_observed_total": self.liquidation_events_observed.get(
+                f"{ex_name}:{symbol}", 0
+            ),
         }
 
     @staticmethod
@@ -1885,6 +1947,14 @@ class WebSocketManager:
             ),
             "shared_liquidation_subscribers": sum(
                 len(symbols) for symbols in self.liquidation_subscribers.values()
+            ),
+            "liquidation_events_observed": sum(
+                self.liquidation_events_observed.values()
+            ),
+            # Per-stream cumulative counts: the summed total above cannot
+            # identify a stalled stream; this dict can.
+            "liquidation_events_observed_by_stream": dict(
+                self.liquidation_events_observed
             ),
             "shared_evidence_tasks": len(shared_evidence_task_ids),
             "shared_evidence_subscribers": sum(

@@ -9,6 +9,7 @@ from waterfallhunter.core.candle_analyzer import MultiTimeframeAnalyzer
 from waterfallhunter.core.cascade_intelligence import build_cascade_evidence
 from waterfallhunter.core.coinglass import CoinGlassDerivativesClient
 from waterfallhunter.core.derivatives import DerivativesAnalyzer
+from waterfallhunter.core.direct_derivatives import DirectDerivativesClient
 from waterfallhunter.core.entry_decision import provider_independence_from_metrics
 from waterfallhunter.core.microstructure import MicrostructureAnalyzer
 from waterfallhunter.core.multi_exchange import MultiExchangeGateway
@@ -42,6 +43,10 @@ class MultiExchangeValidator:
             settings.coinglass_api_key,
             settings.coinglass_base_url,
         )
+        # No key, no signup: public REST on Binance -> OKX -> Bybit. Tried
+        # only after the CCXT path and CoinGlass have both failed, so the
+        # existing working paths keep their priority.
+        self.direct_derivatives = DirectDerivativesClient()
 
         self._benchmark_cache: dict[str, tuple[float, dict]] = {}
         self.stage_lifecycle_store = None
@@ -131,6 +136,56 @@ class MultiExchangeValidator:
         sources = metrics.get("data_sources")
         if isinstance(sources, dict):
             sources["liquidations"] = f"{exchange_name}:public_ws"
+
+    async def _attach_okx_rest_liquidation_flow(
+        self,
+        metrics: dict[str, Any],
+        *,
+        mapped_symbol: str,
+        now: float | None = None,
+    ) -> None:
+        """Fill liquidation_flow from OKX public REST when the WS stream has none.
+
+        Binance ``forceOrders`` needs an API key and Bybit has no public
+        REST liquidations, so OKX is the only public REST source. Runs only
+        when the WS attach left no flow; a REST poll that finds no event
+        inside the 60s freshness window still leaves the flow absent rather
+        than inventing one. Fail-closed on every error.
+        """
+        if isinstance(metrics.get("liquidation_flow"), dict):
+            return
+        direct_client = getattr(self, "direct_derivatives", None)
+        ws_manager = getattr(self, "ws_manager", None)
+        if direct_client is None or ws_manager is None:
+            return
+        ingest = getattr(ws_manager, "ingest_rest_liquidations", None)
+        getter = getattr(ws_manager, "get_realtime_liquidation_flow", None)
+        if not callable(ingest) or not callable(getter):
+            return
+        market_id = self._direct_market_id([], mapped_symbol)
+        if market_id is None:
+            return
+        try:
+            fetched = await direct_client.fetch_okx_liquidations(market_id=market_id)
+        except Exception:
+            return
+        if not isinstance(fetched, dict) or fetched.get("available") is not True:
+            return
+        events = fetched.get("events")
+        unified = fetched.get("unified_symbol")
+        if not isinstance(events, list) or not events or not isinstance(unified, str):
+            return
+        try:
+            ingest("okx", unified, events, received_at=now)
+            flow = getter("okx", unified, now=now)
+        except Exception:
+            return
+        if not isinstance(flow, dict) or flow.get("available") is not True:
+            return
+        metrics["liquidation_flow"] = flow
+        sources = metrics.get("data_sources")
+        if isinstance(sources, dict):
+            sources["liquidations"] = "okx:public_rest"
 
     def _position_setup_from_candle_capture(
         self,
@@ -1143,6 +1198,30 @@ class MultiExchangeValidator:
             )
         )
 
+    @staticmethod
+    def _direct_market_id(
+        candidates: list[tuple[str, str, Any]],
+        selected_symbol: str,
+    ) -> str | None:
+        """Return a Binance-style market id (e.g. ``BTCUSDT``) for REST fallback.
+
+        Prefers the canonical market id from a candidate exchange's market
+        table; otherwise derives it from the unified symbol
+        (``BTC/USDT:USDT`` -> ``BTCUSDT``). Returns None when neither yields
+        a USDT perpetual id.
+        """
+        for _, mapped_symbol, exchange_instance in candidates:
+            markets = getattr(exchange_instance, "markets", {})
+            market = markets.get(mapped_symbol) if isinstance(markets, dict) else None
+            market_id = market.get("id") if isinstance(market, dict) else None
+            if isinstance(market_id, str) and market_id.endswith("USDT"):
+                return market_id
+        if isinstance(selected_symbol, str) and selected_symbol:
+            derived = selected_symbol.replace("/", "").split(":")[0]
+            if derived.endswith("USDT") and len(derived) > len("USDT"):
+                return derived
+        return None
+
     async def _derivatives_context(
         self,
         symbol: str,
@@ -1515,6 +1594,50 @@ class MultiExchangeValidator:
                 )
                 if coinglass.get("source_capture") is not None:
                     attempted[-1]["source_capture"] = coinglass.get("source_capture")
+
+        # Direct-exchange public REST fallback (Binance -> OKX -> Bybit).
+        # Tried only when the CCXT path and CoinGlass both failed. CoinGlass
+        # stays the optional aggregator when a key+plan exists; the direct
+        # fallback needs no key and is what actually restores coverage when
+        # the free CoinGlass plan answers 401 "Upgrade plan".
+        direct_client = getattr(self, "direct_derivatives", None)
+        if direct_client is not None:
+            direct_market_id = self._direct_market_id(
+                coinglass_candidates, selected_symbol
+            )
+            if direct_market_id is None:
+                record_failure(
+                    "direct",
+                    selected_symbol,
+                    None,
+                    None,
+                    "no USDT perpetual market id for direct-exchange fallback",
+                )
+            else:
+                direct = await direct_client.fetch_packet(
+                    market_id=direct_market_id,
+                    analyzer=self.derivatives,
+                )
+                if direct.get("available"):
+                    direct["fallback_attempts"] = (
+                        list(attempted) + list(direct.get("fallback_attempts") or [])
+                    )
+                    return direct
+                for attempt in direct.get("fallback_attempts") or []:
+                    if isinstance(attempt, dict):
+                        attempted.append(attempt)
+                record_failure(
+                    "direct",
+                    direct.get("mapped_symbol"),
+                    direct.get("market_id"),
+                    direct.get("retrieved_at"),
+                    str(
+                        direct.get(
+                            "reason",
+                            "direct-exchange derivatives unavailable",
+                        )
+                    ),
+                )
 
         return {
             "available": False,
@@ -2555,6 +2678,12 @@ class MultiExchangeValidator:
             mapped_symbol=mapped_sym,
             now=float(cascade_evaluated_at),
         )
+        if "liquidation_flow" not in metrics:
+            await self._attach_okx_rest_liquidation_flow(
+                metrics,
+                mapped_symbol=mapped_sym,
+                now=float(cascade_evaluated_at),
+            )
         metrics["cascade_intelligence"] = build_cascade_evidence(
             metrics,
             evaluated_at=cascade_evaluated_at,

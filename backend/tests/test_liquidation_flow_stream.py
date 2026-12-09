@@ -32,6 +32,28 @@ def test_liquidation_cache_normalizes_long_short_notional_and_burst_ratio() -> N
     assert flow["observed_at"] == 99.0
 
 
+def test_quiet_window_reports_cumulative_count_without_flow() -> None:
+    manager = WebSocketManager()
+    symbol = "QUIET/USDT:USDT"
+    manager._ingest_liquidations(
+        "binance",
+        symbol,
+        [{"timestamp": 70_000, "side": "sell", "contracts": 3.0, "contractSize": 1.0, "price": 100.0}],
+        received_at=100.0,
+    )
+    # At now=200 the only event is 130s old (past the 120s retention), so
+    # the window is empty — but the stream is known, so the cumulative
+    # count stays visible instead of collapsing to None.
+    flow = manager.get_realtime_liquidation_flow("binance", symbol, now=200.0)
+    assert flow is not None
+    assert flow["available"] is False
+    assert flow["sample_count_1m"] == 0
+    assert flow["liquidation_velocity_usd_per_min"] == 0.0
+    assert flow["events_observed_total"] == 1
+    # A stream that was never ingested stays unknown.
+    assert manager.get_realtime_liquidation_flow("binance", "NEVER/USDT:USDT", now=200.0) is None
+
+
 def test_subscription_starts_and_unsubscribe_stops_liquidation_stream(monkeypatch) -> None:
     manager = WebSocketManager()
     symbol = "TEST/USDT:USDT"
@@ -441,6 +463,8 @@ def test_runtime_diagnostics_exposes_liquidation_fanout_shape() -> None:
         "liquidation_tasks": 2,
         "shared_liquidation_tasks": 1,
         "shared_liquidation_subscribers": 2,
+        "liquidation_events_observed": 0,
+        "liquidation_events_observed_by_stream": {},
         "shared_evidence_tasks": 0,
         "shared_evidence_subscribers": 0,
         "shared_evidence_active_subscribers": 0,
@@ -752,3 +776,51 @@ def test_new_liquidation_exchange_rechecks_same_venue_retirement_before_admissio
         assert created[-1][0] == "bybit"
 
     asyncio.run(scenario())
+
+
+def test_liquidation_event_counter_counts_new_events_only() -> None:
+    manager = WebSocketManager()
+    symbol = "COUNT/USDT:USDT"
+    rows = [
+        {"timestamp": 70_000, "side": "sell", "contracts": 3.0, "contractSize": 1.0, "price": 100.0},
+        {"timestamp": 95_000, "side": "sell", "contracts": 4.0, "contractSize": 1.0, "price": 100.0},
+    ]
+    manager._ingest_liquidations("binance", symbol, rows, received_at=100.0)
+    # Re-ingesting the same rows is deduplicated and must not move the counter.
+    manager._ingest_liquidations("binance", symbol, rows, received_at=100.0)
+    manager._ingest_liquidations(
+        "binance",
+        symbol,
+        [{"timestamp": 99_000, "side": "buy", "contracts": 1.0, "contractSize": 1.0, "price": 100.0}],
+        received_at=100.0,
+    )
+
+    assert manager.liquidation_event_counts() == {"binance:COUNT/USDT:USDT": 3}
+    assert manager.runtime_diagnostics()["liquidation_events_observed"] == 3
+    assert manager.runtime_diagnostics()["liquidation_events_observed_by_stream"] == {
+        "binance:COUNT/USDT:USDT": 3
+    }
+    flow = manager.get_realtime_liquidation_flow("binance", symbol, now=100.0)
+    assert flow is not None
+    assert flow["events_observed_total"] == 3
+
+
+def test_rest_liquidation_ingest_shares_store_counter_and_flow() -> None:
+    manager = WebSocketManager()
+    symbol = "REST/USDT:USDT"
+    # A subscribed-but-quiet stream reports a stable zero total.
+    assert manager.liquidation_event_counts() == {}
+    manager.ingest_rest_liquidations(
+        "okx",
+        symbol,
+        [{"timestamp": 95_000, "side": "sell", "notional_usd": 19_200.0}],
+        received_at=100.0,
+    )
+
+    assert manager.liquidation_event_counts() == {"okx:REST/USDT:USDT": 1}
+    flow = manager.get_realtime_liquidation_flow("okx", symbol, now=100.0)
+    assert flow is not None
+    assert flow["available"] is True
+    assert flow["source_exchange"] == "okx"
+    assert flow["long_liquidation_notional_1m"] == 19_200.0
+    assert flow["events_observed_total"] == 1

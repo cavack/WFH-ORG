@@ -802,6 +802,7 @@ def test_host_deploy_removes_release_containers_before_activation_and_rollback()
         "waterfall-watchdog",
         "waterfall-prometheus",
         "waterfall-grafana",
+        "ollama",
     ):
         assert container in helper
     assert "docker rm -f" in helper
@@ -1235,3 +1236,84 @@ def test_monitoring_services_keep_image_default_config_flags() -> None:
     assert any(
         flag.startswith("--web.external-url=") for flag in alertmanager_command
     )
+
+
+def test_prometheus_static_ip_and_ollama_service() -> None:
+    """Prometheus is reached by a static IP and Ollama is compose-managed.
+
+    Docker never creates the loopback host port mapping for the prometheus
+    service on wfh-prod (verified across daemon restart, force-recreate,
+    network recreate, full down/up, and a host-port change to 19090), so
+    nginx proxies to the service's static application-network IP. The
+    application subnet defaults to 172.20.0.0/16 because Docker auto-assigned
+    it before and it changed (172.18.0.0/16 -> 172.20.0.0/16) on the
+    2026-12-09 redeploy; WFH_APP_SUBNET / WFH_PROMETHEUS_IP override the
+    default together on a host where another Docker network already uses it.
+    Ollama is the local AI advisory provider; its model already lives in
+    the host-owned ollama_data volume, so the volume must stay external and
+    is provisioned before `docker compose up` instead.
+    """
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+
+    # (a) Prometheus static IP + defaulted application subnet.
+    app_ipam = compose["networks"]["application"]["ipam"]["config"]
+    assert {"subnet": "${WFH_APP_SUBNET:-172.20.0.0/16}"} in app_ipam
+    prometheus_networks = services["prometheus"]["networks"]
+    assert isinstance(prometheus_networks, dict)
+    assert (
+        prometheus_networks["application"]["ipv4_address"]
+        == "${WFH_PROMETHEUS_IP:-172.20.0.10}"
+    )
+    assert services["prometheus"]["ports"] == ["127.0.0.1:9090:9090"]
+
+    # (b) Nginx Prometheus proxy points at the static IP, not loopback.
+    nginx = (ROOT / "deploy" / "nginx" / "waterfallhunter.conf").read_text(encoding="utf-8")
+    prometheus_block = nginx.split("# Prometheus.", maxsplit=1)[1].split(
+        "# Alertmanager.", maxsplit=1
+    )[0]
+    assert "proxy_pass http://172.20.0.10:9090;" in prometheus_block
+    assert "proxy_pass http://127.0.0.1:9090;" not in prometheus_block
+
+    # (c) Ollama service: pinned image, memory limit, both networks, volume.
+    ollama = services["ollama"]
+    assert ollama["image"] == (
+        "ollama/ollama@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd"
+    )
+    assert ollama["container_name"] == "ollama"
+    assert ollama["deploy"]["resources"]["limits"]["memory"] == "800M"
+    assert set(ollama["networks"]) == {"egress", "application"}
+    assert "ollama_data:/root/.ollama" in ollama["volumes"]
+    assert "ollama" in ollama["healthcheck"]["test"]
+    assert "list" in ollama["healthcheck"]["test"]
+    assert compose["volumes"]["ollama_data"]["external"] is True
+
+    # (d) The external ollama_data volume is provisioned before compose up,
+    # so a clean host does not fail on the missing external volume.
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    quick_start = readme.split(
+        "## Quick start with Docker Compose", maxsplit=1
+    )[1]
+    assert quick_start.index(
+        "docker volume create ollama_data"
+    ) < quick_start.index("docker compose up --build -d")
+    assert quick_start.index(
+        "docker compose up --build -d"
+    ) < quick_start.index("docker compose exec ollama ollama pull qwen2.5:0.5b")
+    deploy = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "ensure_external_volumes() {" in deploy
+    assert "docker volume create ollama_data" in deploy
+    main_sequence = _main_deploy_sequence(deploy)
+    target_up = main_sequence.index("docker compose up -d")
+    assert main_sequence.rfind("ensure_external_volumes", 0, target_up) >= 0
+
+    # (e) The installed nginx site proxies to the Prometheus static IP from
+    # the rendered Compose config, so a WFH_PROMETHEUS_IP override cannot
+    # leave the public endpoint pointing at the stale default.
+    installer = deploy.split("install_nginx_site() {", maxsplit=1)[1].split(
+        "\n}\n", maxsplit=1
+    )[0]
+    assert "docker compose config --format json" in installer
+    assert "ipv4_address" in installer
+    assert "proxy_pass http://" in installer
+    assert installer.index("install -m 0644") < installer.index("nginx -t")

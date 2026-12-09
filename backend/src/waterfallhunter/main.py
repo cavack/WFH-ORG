@@ -568,6 +568,12 @@ if "websocket_shared_liquidation_subscribers_metric" not in globals():
         "Symbols routed through exchange-wide liquidation consumers.",
     )
 
+if "websocket_liquidation_events_observed_metric" not in globals():
+    websocket_liquidation_events_observed_metric = Gauge(
+        "waterfall_liquidation_events_observed_total",
+        "Cumulative liquidation events observed across all liquidation streams.",
+    )
+
 if "websocket_shared_evidence_tasks_metric" not in globals():
     websocket_shared_evidence_tasks_metric = Gauge(
         "waterfall_websocket_shared_evidence_tasks",
@@ -1772,6 +1778,9 @@ def _update_websocket_metrics() -> None:
     websocket_shared_liquidation_subscribers_metric.set(
         float(snapshot["shared_liquidation_subscribers"])
     )
+    websocket_liquidation_events_observed_metric.set(
+        float(snapshot["liquidation_events_observed"])
+    )
     websocket_shared_evidence_tasks_metric.set(
         float(snapshot["shared_evidence_tasks"])
     )
@@ -1994,12 +2003,20 @@ def _sync_websocket_evidence_subscription(
         manager.subscribe(*current_source)
         return
     if normalized_state == "FUEL-RICH":
+        # FUEL-RICH keeps shared market evidence (no direct orderbook/ticker/
+        # trades), but liquidation evidence is now subscribed too: cascade
+        # needs liquidation flow before PRE-TRIGGER, and the shared Binance
+        # stream (or a per-symbol stream elsewhere) is the cheap way to get
+        # it. The event-count metric distinguishes a live-but-quiet stream
+        # from a dead one.
         if manager.has_shared_evidence_direct_fallback(*current_source):
             manager.subscribe_shared_evidence(*current_source)
+            manager.subscribe_liquidations(*current_source)
             return
         if manager.has_direct_evidence_subscription(*current_source):
             manager.unsubscribe(*current_source)
         manager.subscribe_shared_evidence(*current_source)
+        manager.subscribe_liquidations(*current_source)
         return
     _retire_websocket_evidence_source(current_source)
 
