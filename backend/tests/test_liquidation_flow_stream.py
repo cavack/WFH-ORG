@@ -32,6 +32,28 @@ def test_liquidation_cache_normalizes_long_short_notional_and_burst_ratio() -> N
     assert flow["observed_at"] == 99.0
 
 
+def test_quiet_window_reports_cumulative_count_without_flow() -> None:
+    manager = WebSocketManager()
+    symbol = "QUIET/USDT:USDT"
+    manager._ingest_liquidations(
+        "binance",
+        symbol,
+        [{"timestamp": 70_000, "side": "sell", "contracts": 3.0, "contractSize": 1.0, "price": 100.0}],
+        received_at=100.0,
+    )
+    # At now=200 the only event is 130s old (past the 120s retention), so
+    # the window is empty — but the stream is known, so the cumulative
+    # count stays visible instead of collapsing to None.
+    flow = manager.get_realtime_liquidation_flow("binance", symbol, now=200.0)
+    assert flow is not None
+    assert flow["available"] is False
+    assert flow["sample_count_1m"] == 0
+    assert flow["liquidation_velocity_usd_per_min"] == 0.0
+    assert flow["events_observed_total"] == 1
+    # A stream that was never ingested stays unknown.
+    assert manager.get_realtime_liquidation_flow("binance", "NEVER/USDT:USDT", now=200.0) is None
+
+
 def test_subscription_starts_and_unsubscribe_stops_liquidation_stream(monkeypatch) -> None:
     manager = WebSocketManager()
     symbol = "TEST/USDT:USDT"
@@ -442,6 +464,7 @@ def test_runtime_diagnostics_exposes_liquidation_fanout_shape() -> None:
         "shared_liquidation_tasks": 1,
         "shared_liquidation_subscribers": 2,
         "liquidation_events_observed": 0,
+        "liquidation_events_observed_by_stream": {},
         "shared_evidence_tasks": 0,
         "shared_evidence_subscribers": 0,
         "shared_evidence_active_subscribers": 0,
@@ -774,6 +797,9 @@ def test_liquidation_event_counter_counts_new_events_only() -> None:
 
     assert manager.liquidation_event_counts() == {"binance:COUNT/USDT:USDT": 3}
     assert manager.runtime_diagnostics()["liquidation_events_observed"] == 3
+    assert manager.runtime_diagnostics()["liquidation_events_observed_by_stream"] == {
+        "binance:COUNT/USDT:USDT": 3
+    }
     flow = manager.get_realtime_liquidation_flow("binance", symbol, now=100.0)
     assert flow is not None
     assert flow["events_observed_total"] == 3

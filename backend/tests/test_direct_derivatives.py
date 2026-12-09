@@ -5,6 +5,7 @@ Timestamps are built relative to the real clock because the analyzer
 enforces freshness against ``time.time()``.
 """
 
+import asyncio
 import time
 
 import httpx
@@ -86,24 +87,30 @@ def _okx_handler(request: httpx.Request) -> httpx.Response:
     latest = now_ms - 5 * 60 * 1000
     params = dict(request.url.params)
     path = request.url.path
-    # The rubik trap: ccy must be the base coin, with no instId.
+    # Per-contract rubik endpoints take instId, never ccy.
     if "rubik" in path:
-        assert params.get("ccy") in {"BTC", "ALGO", "INIT"}, params
-        assert "instId" not in params, params
-    if path == "/api/v5/rubik/stat/contracts/open-interest-volume":
-        # Rubik ignores `limit`: return 25 rows; the client must slice to 13.
+        assert params.get("instId") in {"BTC-USDT-SWAP", "ALGO-USDT-SWAP", "INIT-USDT-SWAP"}, params
+        assert "ccy" not in params, params
+    if path == "/api/v5/rubik/stat/contracts/open-interest-history":
+        # Rows are [ts, oi contracts, oiCcy, oiUsd]. The client must slice
+        # the 25 returned rows to 13.
         rows = [
-            [str(ts), str(1_500_000_000 + i * 1_000_000), str(10_000_000 + i)]
+            [
+                str(ts),
+                str(100_000 + i * 100),
+                str(100 + i),
+                str(4_800_000_000 + i * 5_000_000),
+            ]
             for i, ts in enumerate(_five_minute_rows(latest, count=25))
         ]
         return httpx.Response(200, json=_okx_rubik(rows))
-    if path == "/api/v5/rubik/stat/taker-volume":
+    if path == "/api/v5/rubik/stat/taker-volume-contract":
         # Rows are [ts, sellVol, buyVol] — sell first.
         rows = [
             [str(ts), "100.0", "125.0"] for ts in _five_minute_rows(latest, count=25)
         ]
         return httpx.Response(200, json=_okx_rubik(rows))
-    if path == "/api/v5/rubik/stat/contracts/long-short-account-ratio":
+    if path == "/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader":
         rows = [[str(ts), "1.5"] for ts in _five_minute_rows(latest, count=25)]
         return httpx.Response(200, json=_okx_rubik(rows))
     if path == "/api/v5/public/funding-rate-history":
@@ -207,6 +214,9 @@ async def test_fallback_order_binance_then_okx_then_bybit():
     assert packet["source_exchange"] == "direct:okx"
     assert packet["taker_buy_sell_ratio"] == 1.25
     assert packet["top_trader_long_short_ratio"] == 1.5
+    # 13-row slice of 25 OI rows: latest row is i=24, OI in USD is row[3].
+    assert packet["open_interest_usdt"] == 4_800_000_000 + 24 * 5_000_000
+    assert packet["oi_change_1h_pct"] > 0
     # 13-row slice of 25 rubik rows: 60-minute span, so the 1h taker change exists.
     assert packet["taker_ratio_change_1h"] == 0.0
     assert [attempt["exchange"] for attempt in packet["fallback_attempts"]] == [
@@ -262,13 +272,81 @@ def test_okx_rubik_trap_codes_are_rejected():
 
 def test_okx_symbol_mapping():
     assert DirectDerivativesClient._okx_parts("BTCUSDT") == ("BTC", "BTC-USDT-SWAP")
-    assert DirectDerivativesClient._okx_parts("1000PEPEUSDT") == (
-        "1000PEPE",
-        "1000PEPE-USDT-SWAP",
+    # Binance multiplier prefixes are not OKX instrument names.
+    assert DirectDerivativesClient._okx_parts("1000PEPEUSDT") == ("PEPE", "PEPE-USDT-SWAP")
+    assert DirectDerivativesClient._okx_parts("10000BONKUSDT") == ("BONK", "BONK-USDT-SWAP")
+    assert DirectDerivativesClient._okx_parts("1MBABYDOGEUSDT") == (
+        "BABYDOGE",
+        "BABYDOGE-USDT-SWAP",
     )
+    assert DirectDerivativesClient._okx_parts("1000SATSUSDT") == ("SATS", "SATS-USDT-SWAP")
+    # ...but a leading digit that is part of the coin name is kept.
+    assert DirectDerivativesClient._okx_parts("1INCHUSDT") == ("1INCH", "1INCH-USDT-SWAP")
     assert DirectDerivativesClient._okx_parts("BTC/USD") is None
     assert DirectDerivativesClient._unified_symbol("ALGOUSDT") == "ALGO/USDT:USDT"
     assert DirectDerivativesClient._unified_symbol("ALGO/USD") is None
+
+
+@pytest.mark.asyncio
+async def test_okx_requests_to_one_endpoint_are_paced(monkeypatch):
+    monkeypatch.setattr(
+        "waterfallhunter.core.direct_derivatives._OKX_MIN_INTERVAL_SECONDS",
+        0.1,
+    )
+    client = DirectDerivativesClient()
+    started = time.monotonic()
+    await asyncio.gather(
+        *(client._pace_okx("/api/v5/rubik/stat/taker-volume-contract") for _ in range(4))
+    )
+    # 4 pacings of one endpoint reserve slots 0.1s apart: ~0.3s total.
+    assert time.monotonic() - started >= 0.25
+
+
+@pytest.mark.asyncio
+async def test_okx_liquidations_use_aliased_inst_id():
+    now_ms = _now_ms()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v5/public/instruments":
+            params = dict(request.url.params)
+            assert params["instId"] == "PEPE-USDT-SWAP"
+            return httpx.Response(
+                200,
+                json={"code": "0", "data": [{"instId": "PEPE-USDT-SWAP", "ctVal": "1000"}], "msg": ""},
+            )
+        if request.url.path == "/api/v5/public/liquidation-orders":
+            params = dict(request.url.params)
+            assert params["uly"] == "PEPE-USDT"
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "data": [
+                        {
+                            "details": [
+                                {
+                                    "ts": str(now_ms - 30_000),
+                                    "side": "sell",
+                                    "sz": "40",
+                                    "bkPx": "0.00001",
+                                    "posSide": "long",
+                                }
+                            ]
+                        }
+                    ],
+                    "msg": "",
+                },
+            )
+        return httpx.Response(404, json={"code": "1", "msg": "not found"})
+
+    client = DirectDerivativesClient(transport=httpx.MockTransport(handler))
+    result = await client.fetch_okx_liquidations(market_id="1000PEPEUSDT")
+
+    assert result["available"] is True
+    # The liquidation store keys on the Binance-style unified symbol.
+    assert result["unified_symbol"] == "1000PEPE/USDT:USDT"
+    assert len(result["events"]) == 1
+    assert result["events"][0]["notional_usd"] == pytest.approx(0.4)
 
 
 @pytest.mark.asyncio
