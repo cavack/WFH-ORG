@@ -796,7 +796,7 @@ def test_evidence_collection_failure_is_logged(caplog):
     assert "RuntimeError" in caplog.text
 
 
-def test_loop_first_orderbook_survives_slow_trade_fetch_without_refetch():
+def test_loop_first_orderbook_aging_out_during_trade_fetch_is_refreshed():
     now = time.time()
     first = {
         "timestamp": int((now - 4.0) * 1000),
@@ -816,8 +816,8 @@ def test_loop_first_orderbook_survives_slow_trade_fetch_without_refetch():
             observed = int(time.time() * 1000)
             return {
                 "timestamp": observed,
-                "bids": [[10.0, 100.0]],
-                "asks": [[10.01, 100.0]],
+                "bids": [[12.0, 100.0]],
+                "asks": [[12.01, 100.0]],
             }
 
         async def fetch_trades(self, symbol, limit):
@@ -841,9 +841,74 @@ def test_loop_first_orderbook_survives_slow_trade_fetch_without_refetch():
         )
     )
 
-    # The loop's first book was fresh at receipt (4s old); the 2s trades
-    # fetch must not age it out, and no repair refetch may happen.
-    assert exchange.book_calls == 2
+    # The loop's first book was fresh at receipt (4s old) but the 2s
+    # trades fetch ages it past the 5s TTL. Its original receipt time
+    # must be kept — re-stamping it at collection start would launder
+    # the stale book fresh — so the expired series is discarded and a
+    # fresh series is fetched instead (2 initial + 3 refresh calls).
+    # The captured snapshots are the fresh REST books, not the 4s-old
+    # first book.
+    assert exchange.book_calls == 5
     assert result["approved"] is True
     assert result["source_capture"]["raw_trades_captured"] is True
     assert result["source_capture"]["orderbook_snapshots_captured"] is True
+    captured = result["source_capture"]["orderbook_snapshots"]
+    assert captured[0]["bids"] == [[12.0, 100.0]]
+    assert 0 <= time.time() - captured[0]["received_at"] < 2.0
+    assert 0 <= time.time() - result["observed_at"] < 2.0
+
+
+def test_timestamp_only_preloaded_snapshots_are_handled_without_raising():
+    now = time.time()
+    # Three preloaded snapshots with fresh exchange timestamps but no
+    # _received_at: usable as single books by the timestamp fallback
+    # clock, and the span check must fall back to those timestamps
+    # instead of indexing the missing stamp (which used to raise
+    # KeyError before _collect_evidence's handler).
+    analyzer = MicrostructureAnalyzer(snapshot_delay_seconds=0.25)
+    snapshots = [
+        {
+            "timestamp": int((now - offset) * 1000),
+            "bids": [[10.0, 100.0]],
+            "asks": [[10.1, 100.0]],
+        }
+        for offset in (0.6, 0.3, 0.0)
+    ]
+    assert analyzer._preloaded_snapshots_are_usable(snapshots, now=now) is True
+
+    trades = [
+        {
+            "id": f"pre-{index}",
+            "timestamp": int(now * 1000),
+            "side": "sell",
+            "price": 10.0,
+            "amount": 1.0,
+        }
+        for index in range(20)
+    ]
+
+    class NoRestExchange:
+        async def fetch_order_book(self, symbol, limit):
+            raise AssertionError("timestamp-only preloaded snapshots must be reused")
+
+        async def fetch_trades(self, symbol, limit):
+            raise AssertionError("fresh preloaded trades must be reused")
+
+    result = asyncio.run(
+        analyzer.analyze(
+            NoRestExchange(),
+            "TEST/USDT:USDT",
+            snapshots[-1],
+            {
+                "limits": {"amount": {"min": 0.01}, "cost": {"min": 1.0}},
+                "contractSize": 1.0,
+            },
+            preloaded_snapshots=snapshots,
+            preloaded_trades=trades,
+        )
+    )
+
+    # No KeyError: the timestamp-only series is reused (its exchange
+    # timestamps prove freshness and span) and no REST call is made.
+    assert result["source_capture"]["orderbook_snapshots_captured"] is True
+    assert result.get("reason") != "stale orderbook snapshot"
