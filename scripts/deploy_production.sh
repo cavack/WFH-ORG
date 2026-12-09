@@ -445,7 +445,8 @@ remove_release_containers_before_compose_handoff() {
     waterfall-frontend \
     waterfall-watchdog \
     waterfall-prometheus \
-    waterfall-grafana; do
+    waterfall-grafana \
+    ollama; do
     if docker inspect "$container" >/dev/null 2>&1; then
       log "removing fixed-name container before Compose handoff: ${container}"
       docker rm -f "$container" >/dev/null || return 1

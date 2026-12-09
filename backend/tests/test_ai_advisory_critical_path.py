@@ -30,6 +30,10 @@ def test_trigger_persistence_does_not_wait_for_gemini_advisory(monkeypatch) -> N
             reference_observed_at,
         ),
     )
+    # The observational advisory routes to Gemini when a key is configured;
+    # pin one here so the slow-Gemini patch below is the provider under test
+    # (without a key the engine would route to the local Ollama provider).
+    monkeypatch.setattr(main.ai_veto, "api_key", "test-gemini-key")
 
     async def valid_trigger(*args, **kwargs):
         return {

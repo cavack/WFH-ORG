@@ -7,12 +7,20 @@ from waterfallhunter import main
 from waterfallhunter.core.ai_veto import AIVetoEngine
 
 
-def test_ai_veto_engine_has_no_local_model_fallback():
+def test_ai_veto_engine_has_local_ollama_provider_by_default():
+    """The local Ollama model is the fallback advisory provider.
+
+    It fills the advisory slot when no Gemini key is configured and never
+    changes a decision. This replaces the earlier no-local-fallback policy
+    (2026-12-09, user instruction: free local AI on the host).
+    """
     engine = AIVetoEngine()
 
-    assert not hasattr(engine, "ollama_url")
-    assert not hasattr(engine, "ollama_model")
-    assert not hasattr(engine, "_get_ollama_opinion")
+    assert engine.ai_provider == "auto"
+    assert engine.ollama_base_url == "http://ollama:11434"
+    assert engine.ollama_model == "qwen2.5:0.5b"
+    assert hasattr(engine, "_get_ollama_opinion")
+    assert engine._resolve_provider() == "ollama"
 
 
 def test_deterministic_veto_does_not_invoke_gemini(monkeypatch):
@@ -46,6 +54,9 @@ def test_deterministic_veto_does_not_invoke_gemini(monkeypatch):
 
 def test_evaluate_symbol_preserves_the_advisory_provider(monkeypatch):
     engine = AIVetoEngine()
+    # Pin a Gemini key so the auto provider resolves to Gemini for this test;
+    # without one the engine would route to the local Ollama provider.
+    engine.api_key = "test-gemini-key"
 
     async def opinion(*args, **kwargs):
         return {
