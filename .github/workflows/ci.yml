@@ -204,6 +204,24 @@ jobs:
       - name: Validate canonical repository hygiene
         run: python scripts/verify_repository_hygiene.py --root .
 
+  governance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Manifest vs shipped-code cross-check
+        run: python scripts/wfh_council.py validate
+      - name: Model-change scope guard
+        run: |
+          python scripts/verify_model_change_scope.py \
+            --base "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --head HEAD
+
   deploy-production:
     needs:
       - backend
@@ -211,6 +229,7 @@ jobs:
       - dependency-audit
       - container-validation
       - repository-hygiene
+      - governance
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy_production == true }}
     uses: ./.github/workflows/deploy-production.yml
     with:

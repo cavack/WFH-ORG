@@ -273,7 +273,7 @@ def test_snapshot_marks_unknown_runtime_and_preserves_policy_assertion() -> None
         "value": False,
     }
     assert snapshot["protected_invariants"]["entry_ready_minimum"] == 78.0
-    assert snapshot["protected_invariants"]["anti_chase_atr"] == 1.2
+    assert snapshot["protected_invariants"]["anti_chase_atr"] == 2.0
 
 
 def test_snapshot_cli_emits_stable_json(capsys) -> None:

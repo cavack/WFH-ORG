@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import shutil
 import subprocess
@@ -11,17 +12,153 @@ from pathlib import Path
 from typing import Any
 
 
-EXPECTED_INVARIANTS = {
+# Invariants that are structural policy statements, not single code values.
+# They are enforced by code shape and by tests; the validator checks the
+# manifest still declares them exactly. Every numeric or gate-shaped
+# invariant lives in CODE_CHECKED_INVARIANTS below and is verified against
+# the shipped decision code.
+MANIFEST_ONLY_INVARIANTS = {
     "live_order_placement": "FORBIDDEN",
-    "live_trading_enabled": False,
     "missing_evidence_directional_imputation": "FORBIDDEN",
-    "entry_ready_minimum": 78.0,
-    "forming_minimum": 55.0,
-    "anti_chase_atr": 1.2,
     "persistence_before_notification": True,
     "immutable_signal_provenance": True,
     "frontend_decision_logic_authority": "BACKEND_ONLY",
 }
+
+# Manifest key -> (source module relative to the repo root, reader kind,
+# code field). The validator reads each value from the shipped decision
+# code with the AST (never by importing or executing the module) and
+# compares it with the manifest. This closes the hole that let the code
+# drift 78 -> 70 -> 72 -> 78 while the manifest still said 78.0/1.2 and no
+# check ever read the code: PR #71 moved anti-chase 1.2 -> 2.0, timing
+# >=10 -> >=5 and the cross rule hard -> soft, and only the changelog row
+# recorded it -- the manifest and the validator never noticed.
+ENTRY_DECISION_MODULE = "backend/src/waterfallhunter/core/entry_decision.py"
+RUNTIME_CONFIG_MODULE = "backend/src/waterfallhunter/config.py"
+
+CODE_CHECKED_INVARIANTS = {
+    # manifest key: (module, reader, code field)
+    "entry_ready_minimum": (ENTRY_DECISION_MODULE, "policy_field", "entry_ready_minimum"),
+    "forming_minimum": (ENTRY_DECISION_MODULE, "policy_field", "forming_minimum"),
+    "anti_chase_atr": (ENTRY_DECISION_MODULE, "policy_field", "anti_chase_hard_block_atr"),
+    "max_analysis_age_seconds": (ENTRY_DECISION_MODULE, "policy_field", "max_analysis_age_seconds"),
+    "max_reference_age_seconds": (ENTRY_DECISION_MODULE, "policy_field", "max_reference_age_seconds"),
+    "maximum_spread_pct": (ENTRY_DECISION_MODULE, "policy_field", "maximum_spread_pct"),
+    "maximum_slippage_pct": (ENTRY_DECISION_MODULE, "policy_field", "maximum_slippage_pct"),
+    "timing_minimum": (ENTRY_DECISION_MODULE, "timing_compare", "timing"),
+    "coverage_minimum": (ENTRY_DECISION_MODULE, "coverage_compare", "coverage_pct"),
+    "cross_exchange_hard_block": (ENTRY_DECISION_MODULE, "cross_gate", "cross_ok"),
+    "live_trading_enabled": (RUNTIME_CONFIG_MODULE, "settings_field", "live_trading_enabled"),
+}
+
+UNREADABLE = "UNREADABLE"
+
+
+def _parse_ast(path: Path) -> ast.Module | None:
+    try:
+        return ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return None
+
+
+def _class_field_value(tree: ast.Module, class_name: str, field: str) -> Any:
+    """Default of `field` in `class_name`, or None when absent."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef) or node.name != class_name:
+            continue
+        for stmt in node.body:
+            target = None
+            value = None
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                target, value = stmt.target.id, stmt.value
+            elif (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                target, value = stmt.targets[0].id, stmt.value
+            if target == field and isinstance(value, ast.Constant):
+                return value.value
+    return None
+
+
+def _compare_threshold(tree: ast.Module, variable: str) -> float | None:
+    """The constant in the single `variable >= <constant>` comparison.
+
+    The entry-decision module has exactly one such comparison per variable
+    (timing >= 5.0 in build_entry_decision; coverage_pct >= 65.0 in
+    _base_decision). If more than one is ever found the value is ambiguous
+    and this returns None so validation fails closed.
+    """
+    found: list[float] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+            continue
+        if not isinstance(node.ops[0], ast.GtE):
+            continue
+        if not isinstance(node.left, ast.Name) or node.left.id != variable:
+            continue
+        right = node.comparators[0]
+        if isinstance(right, ast.Constant) and isinstance(right.value, (int, float)):
+            found.append(float(right.value))
+    if len(found) == 1:
+        return found[0]
+    return None
+
+
+def _cross_is_hard_gate(tree: ast.Module) -> bool | None:
+    """True when `cross_ok` participates in `_base_decision`'s gates_pass.
+
+    The cross rule is a hard gate exactly when the decision's gate
+    conjunction includes the cross-exchange confirmation. Returns None when
+    the gates_pass assignment cannot be found, so validation fails closed.
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or node.name != "_base_decision":
+            continue
+        for stmt in ast.walk(node):
+            if not isinstance(stmt, ast.Assign):
+                continue
+            if not any(isinstance(t, ast.Name) and t.id == "gates_pass" for t in stmt.targets):
+                continue
+            return any(
+                isinstance(child, ast.Name) and child.id == "cross_ok"
+                for child in ast.walk(stmt.value)
+            )
+    return None
+
+
+def read_shipped_decision_values(repo_root: Path) -> dict[str, dict[str, Any]]:
+    """Read the shipped decision parameters from source, by AST only.
+
+    Returns one entry per manifest key in CODE_CHECKED_INVARIANTS:
+    {"value": <number|bool|UNREADABLE>, "source": "<module>:<field>"}.
+    A value that cannot be located is UNREADABLE so the validator fails
+    closed instead of silently skipping the check.
+    """
+    repo_root = Path(repo_root).resolve()
+    trees: dict[str, ast.Module | None] = {}
+    for module in {spec[0] for spec in CODE_CHECKED_INVARIANTS.values()}:
+        trees[module] = _parse_ast(repo_root / module)
+
+    values: dict[str, dict[str, Any]] = {}
+    for key, (module, kind, field) in CODE_CHECKED_INVARIANTS.items():
+        source = f"{module}:{field}"
+        tree = trees.get(module)
+        value: Any = UNREADABLE
+        if tree is not None:
+            if kind == "policy_field":
+                value = _class_field_value(tree, "EntryDecisionPolicy", field)
+            elif kind == "settings_field":
+                value = _class_field_value(tree, "Settings", field)
+            elif kind in ("timing_compare", "coverage_compare"):
+                value = _compare_threshold(tree, field)
+            elif kind == "cross_gate":
+                value = _cross_is_hard_gate(tree)
+            if value is None:
+                value = UNREADABLE
+        values[key] = {"value": value, "source": source}
+    return values
 
 
 EXPECTED_V2_SKILL_SYSTEM_ROUTE = [
@@ -131,14 +268,34 @@ def _validate_production_authority(
     return []
 
 
-def _validate_invariants(manifest: dict[str, Any]) -> list[str]:
+def _validate_invariants(manifest: dict[str, Any], repo_root: Path) -> list[str]:
     invariants = manifest.get("protected_invariants")
     if not isinstance(invariants, dict):
         return ["protected_invariants must be an object"]
     errors: list[str] = []
-    for key, expected in EXPECTED_INVARIANTS.items():
-        if invariants.get(key) != expected:
+    for key, expected in MANIFEST_ONLY_INVARIANTS.items():
+        if key not in invariants:
+            errors.append(f"protected invariant {key} is missing from the manifest")
+        elif invariants[key] != expected:
             errors.append(f"protected invariant {key} must equal {expected!r}")
+    shipped = read_shipped_decision_values(repo_root)
+    for key in CODE_CHECKED_INVARIANTS:
+        if key not in invariants:
+            errors.append(f"protected invariant {key} is missing from the manifest")
+            continue
+        entry = shipped[key]
+        code_value = entry["value"]
+        if code_value == UNREADABLE:
+            errors.append(
+                f"protected invariant {key}: could not read shipped code value "
+                f"({entry['source']}); refusing to validate blind"
+            )
+            continue
+        if invariants[key] != code_value:
+            errors.append(
+                f"protected invariant {key}: manifest {invariants[key]!r} "
+                f"!= shipped code {code_value!r} ({entry['source']})"
+            )
     return errors
 
 def _validate_tool_inventory(manifest: dict[str, Any]) -> list[str]:
@@ -239,7 +396,7 @@ def validate_manifest(repo_root: Path, manifest: dict[str, Any]) -> list[str]:
     errors.extend(_validate_role_reachability(manifest, roles))
     errors.extend(_validate_v2_required_contract(manifest, roles))
     errors.extend(_validate_production_authority(manifest, roles))
-    errors.extend(_validate_invariants(manifest))
+    errors.extend(_validate_invariants(manifest, repo_root))
     errors.extend(_validate_tool_inventory(manifest))
     errors.extend(_validate_capabilities(manifest))
 
@@ -670,6 +827,10 @@ def build_snapshot(
         },
         "research": research,
         "protected_invariants": manifest["protected_invariants"],
+        "shipped_decision_values": {
+            key: entry["value"]
+            for key, entry in read_shipped_decision_values(repo_root).items()
+        },
         "readiness": {
             "research_promotion_disposition": research.get("promotion_disposition", "UNAVAILABLE"),
             "repo_matches_claimed_production_revision": bool(
