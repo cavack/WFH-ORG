@@ -1497,15 +1497,23 @@ class _KlineExchange:
     async def fetch_ticker(self, symbol):
         return {"last": 10.0}
 
+    def _rows(self, count):
+        return [
+            [1_700_000_000_000 + i * 900_000, 10.0, 10.5, 9.5, 9.8, 100.0]
+            for i in range(count)
+        ]
+
     async def fetch_ohlcv(self, symbol, timeframe, limit):
         self.probe_calls += 1
         assert timeframe == "15m"
-        assert limit == 1
+        assert limit == 20
         if self.klines == "raise":
             raise Exception("BadSymbol: Invalid Trading Pair")
         if self.klines == "empty":
             return []
-        return [[1_700_000_000_000, 10.0, 10.5, 9.5, 9.8, 100.0]]
+        if self.klines == "thin":
+            return self._rows(5)
+        return self._rows(20)
 
 
 def test_confirmation_exchange_falls_through_when_klines_raise():
@@ -1554,3 +1562,63 @@ def test_confirmation_exchange_returns_none_when_no_venue_serves_klines():
             "TEST/USDT:USDT", "binance", reference_price=10.0
         )
     ) == (None, None)
+
+
+def test_confirmation_exchange_skips_thin_history_venue():
+    thin = _KlineExchange(klines="thin")
+    binance = _KlineExchange(klines="ok")
+    gateway = _confirmation_probe_gateway({"lbank": thin, "binance": binance})
+
+    exchange, mapped = asyncio.run(
+        gateway.get_confirmation_exchange(
+            "TEST/USDT:USDT", "bybit", reference_price=10.0
+        )
+    )
+
+    assert exchange is binance
+    assert mapped == "TEST/USDT:USDT"
+    assert thin.probe_calls == 1
+    assert binance.probe_calls == 1
+
+
+def test_confirmation_probe_verdict_is_cached_for_five_minutes():
+    lbank = _KlineExchange(klines="raise")
+    binance = _KlineExchange(klines="ok")
+    gateway = _confirmation_probe_gateway({"lbank": lbank, "binance": binance})
+
+    for _ in range(2):
+        exchange, mapped = asyncio.run(
+            gateway.get_confirmation_exchange(
+                "TEST/USDT:USDT", "bybit", reference_price=10.0
+            )
+        )
+        assert exchange is binance
+        assert mapped == "TEST/USDT:USDT"
+
+    # The kline probe ran once per venue; the second call reused the cache.
+    assert lbank.probe_calls == 1
+    assert binance.probe_calls == 1
+
+
+class _HangingKlineExchange(_KlineExchange):
+    async def fetch_ohlcv(self, symbol, timeframe, limit):
+        self.probe_calls += 1
+        await asyncio.sleep(30.0)
+        return self._rows(20)
+
+
+def test_confirmation_probe_total_deadline_returns_none_fast():
+    hanging = _HangingKlineExchange(klines="ok")
+    gateway = _confirmation_probe_gateway({"lbank": hanging})
+    gateway.confirmation_probe_total_deadline_seconds = 0.2
+
+    started = time.monotonic()
+    result = asyncio.run(
+        gateway.get_confirmation_exchange(
+            "TEST/USDT:USDT", "binance", reference_price=10.0
+        )
+    )
+    elapsed = time.monotonic() - started
+
+    assert result == (None, None)
+    assert elapsed < 5.0

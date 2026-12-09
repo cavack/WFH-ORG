@@ -29,6 +29,9 @@ class MultiExchangeValidator:
     analysis_prefilter_score = 10
     max_cross_exchange_deviation_pct = 5.0
 
+    # Microstructure venue-failure cache TTL (data-speed fix 2026-12-09).
+    microstructure_venue_failure_ttl_seconds = 600.0
+
     benchmark_symbol = "BTC/USDT:USDT"
     benchmark_cache_ttl_seconds = 60.0
 
@@ -50,6 +53,29 @@ class MultiExchangeValidator:
 
         self._benchmark_cache: dict[str, tuple[float, dict]] = {}
         self.stage_lifecycle_store = None
+        # Microstructure venue-failure cache (data-speed fix 2026-12-09):
+        # (symbol, venue, lifecycle state) -> monotonic timestamp of the
+        # last microstructure failure that required falling through to the
+        # next venue. A venue that just failed is not re-probed with an
+        # expensive REST attempt for 600s; the lifecycle state is part of
+        # the key, so a state promotion forces a fresh probe. The cache
+        # only ever skips the REST attempt when no usable WS-preloaded
+        # evidence exists, and it is cleared for the approving venue as
+        # soon as its microstructure approves. It never changes an approval
+        # rule, a threshold, or the venue priority order.
+        self._microstructure_venue_failures: dict[tuple[str, str, str], float] = {}
+
+    def _microstructure_failure_cache(self) -> dict[tuple[str, str, str], float]:
+        """Lazily return the microstructure venue-failure cache.
+
+        Callers may construct the validator with ``object.__new__``
+        without running ``__init__`` (the focused tests do); the cache
+        must still exist instead of raising AttributeError.
+        """
+        cache = getattr(self, "_microstructure_venue_failures", None)
+        if cache is None:
+            cache = self._microstructure_venue_failures = {}
+        return cache
 
     @staticmethod
     def _finite_positive(value: Any) -> bool:
@@ -1923,8 +1949,12 @@ class MultiExchangeValidator:
         reference_price: float,
         reference_source: str = "lbank",
         lifecycle_id: int | None = None,
+        current_state: str | None = None,
     ) -> Dict[str, Any]:
         source_failures = []
+        # Lifecycle state at evaluation time. It keys the microstructure
+        # venue-failure cache so a state promotion forces a fresh probe.
+        cache_state = str(current_state or "WATCH").upper()
         selected = None
         runtime_started_at = time.monotonic()
         runtime_diagnostics: dict[str, Any] = {
@@ -2127,6 +2157,25 @@ class MultiExchangeValidator:
             else:
                 runtime_diagnostics["rest_evidence_fallbacks"] += 1
 
+            if not preloaded_usable:
+                cached_failed_at = self._microstructure_failure_cache().get(
+                    (symbol, ex_name, cache_state)
+                )
+                if (
+                    cached_failed_at is not None
+                    and time.monotonic() - cached_failed_at
+                    < self.microstructure_venue_failure_ttl_seconds
+                ):
+                    source_failures.append(
+                        {
+                            "exchange": ex_name,
+                            "reason": (
+                                "microstructure venue failed recently (cached)"
+                            ),
+                        }
+                    )
+                    continue
+
             microstructure = (
                 await self
                 .microstructure
@@ -2147,6 +2196,9 @@ class MultiExchangeValidator:
                     microstructure
                 )
             ):
+                self._microstructure_failure_cache()[
+                    (symbol, ex_name, cache_state)
+                ] = time.monotonic()
                 source_failures.append(
                     {
                         "exchange": (
@@ -2161,6 +2213,18 @@ class MultiExchangeValidator:
                     }
                 )
                 continue
+
+            # Microstructure approved on this venue: forget recent
+            # failures for this symbol on THIS venue only. Clearing other
+            # venues' failures here would re-probe venues that just failed
+            # for this symbol on every evaluation.
+            _failure_cache = self._microstructure_failure_cache()
+            for _failed_key in [
+                key
+                for key in _failure_cache
+                if key[0] == symbol and key[1] == ex_name
+            ]:
+                del _failure_cache[_failed_key]
 
             candles_started_at = time.monotonic()
             (

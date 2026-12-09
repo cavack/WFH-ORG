@@ -110,7 +110,7 @@ class LBankCatalogScanner:
         self,
         db_adapter,
         max_price: float = 1.0,
-        min_volume_usdt: float = 2_000_000.0,
+        min_volume_usdt: float = 500_000.0,
         dex_client=None,
         onchain_client=None,
         suitability_provider=None,
@@ -133,7 +133,7 @@ class LBankCatalogScanner:
         # and "scan_eligible" totals. Empty until the first fetch.
         self.last_scan_filter_counts: dict = {}
 
-        # Guards concurrent mutation of active_candidates: the six-hour
+        # Guards concurrent mutation of active_candidates: the four-hour
         # catalogue swap (update_catalog) versus per-evaluation writes from
         # concurrently running hunter evaluations.
         self._candidates_lock = asyncio.Lock()
@@ -417,7 +417,7 @@ class LBankCatalogScanner:
         self,
     ) -> bool:
         """
-        Refresh LBank ticker references independently of the six-hour catalogue.
+        Refresh LBank ticker references independently of the four-hour catalogue.
 
         Catalogue membership may be hours old. A price used by the live hunter
         may not.
@@ -781,13 +781,15 @@ class LBankCatalogScanner:
         self,
     ):
         """
-        Apply one complete successful six-hour LBank catalogue snapshot.
+        Apply one complete successful four-hour LBank catalogue snapshot.
 
         A failed/empty fetch does not mutate membership or missing counters.
 
         A symbol is removed only after two consecutive successful catalogue
         snapshots in which it is absent.
         """
+        refresh_started_at = time.monotonic()
+        logger.info("LBank catalog refresh started")
         new_symbols_raw = (
             await self
             ._fetch_catalog_with_retries()
@@ -804,8 +806,10 @@ class LBankCatalogScanner:
                 # instead of replacing them with DB-only projections that
                 # would publish as unavailable.
                 logger.warning(
-                    "Catalog refresh failed; keeping %d live candidates",
+                    "LBank catalog refresh produced no symbols; keeping %d "
+                    "live candidates (duration=%.1fs)",
                     len(self.active_candidates),
+                    time.monotonic() - refresh_started_at,
                 )
             return
 
@@ -948,6 +952,14 @@ class LBankCatalogScanner:
         )
 
         self.catalog_from_cache = False
+        logger.info(
+            "LBank catalog refresh complete: fetched=%d active=%d "
+            "duration=%.1fs counts=%s",
+            len(new_symbols_raw),
+            len(self.active_candidates),
+            time.monotonic() - refresh_started_at,
+            self.last_scan_filter_counts,
+        )
 
     async def _enrich_dex_context(
         self,

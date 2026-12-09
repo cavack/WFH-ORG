@@ -295,7 +295,7 @@ onchain_client = OnChainIntelligence(
 scanner = LBankCatalogScanner(
     db_adapter=db,
     max_price=1.0,
-    min_volume_usdt=2_000_000.0,
+    min_volume_usdt=500_000.0,
     dex_client=dex_client,
     onchain_client=onchain_client,
     suitability_provider=execution_suitability_enricher.for_symbols,
@@ -3399,6 +3399,7 @@ async def evaluate_candidate(
                     reference_source
                 ),
                 lifecycle_id=int(data.get("lifecycle_id") or 1),
+                current_state=current_state,
             )
         )
         full_metrics = result.setdefault("metrics", {})
@@ -4499,7 +4500,7 @@ async def startup_event():
 
     _start_background_task(
         scanner.start_background_scanner(
-            21600
+            14400
         )
     )
 

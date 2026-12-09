@@ -15,7 +15,7 @@ services:
       # normal base-compose deploy. This worker never places orders or gates
       # signals; it only refreshes the shadow evidence store.
       LBANK_EXECUTION_SHADOW_ENABLED: "true"
-      LBANK_EXECUTION_SHADOW_BATCH_SIZE: "8"
+      LBANK_EXECUTION_SHADOW_BATCH_SIZE: "16"
       LBANK_EXECUTION_SHADOW_INTERVAL_SECONDS: "60"
       LBANK_EXECUTION_SHADOW_SUCCESS_RECHECK_SECONDS: "1800"
       LBANK_EXECUTION_SHADOW_FAILURE_RECHECK_SECONDS: "600"

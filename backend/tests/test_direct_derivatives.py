@@ -227,6 +227,61 @@ async def test_fallback_order_binance_then_okx_then_bybit():
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_fetch_packet_skips_recently_failed_venue():
+    handler = _combined_handler(
+        ("fapi.binance.com", _failing_handler),
+        ("www.okx.com", _okx_handler),
+        ("api.bybit.com", _bybit_handler),
+    )
+    client = DirectDerivativesClient(transport=httpx.MockTransport(handler))
+    first = await client.fetch_packet(
+        market_id="BTCUSDT", analyzer=DerivativesAnalyzer()
+    )
+    second = await client.fetch_packet(
+        market_id="BTCUSDT", analyzer=DerivativesAnalyzer()
+    )
+
+    assert first["available"] is True
+    assert first["source_exchange"] == "direct:okx"
+    assert second["available"] is True
+    assert second["source_exchange"] == "direct:okx"
+    # Binance failed on the first sweep and is cached for 5 minutes, so the
+    # second sweep never called it again (4 requests: one per endpoint).
+    binance_calls = [
+        url for url in handler.called if url.startswith("fapi.binance.com")
+    ]
+    assert len(binance_calls) == 4
+    assert any(
+        attempt["exchange"] == "direct:binance"
+        and "cached" in attempt["reason"]
+        for attempt in second["fallback_attempts"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_fetch_packet_total_deadline_returns_unavailable_fast():
+    async def hanging_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30.0)
+        return httpx.Response(500, json={})
+
+    client = DirectDerivativesClient(transport=httpx.MockTransport(hanging_handler))
+    client.TOTAL_DEADLINE_SECONDS = 0.2
+    started = time.monotonic()
+    packet = await client.fetch_packet(
+        market_id="BTCUSDT", analyzer=DerivativesAnalyzer()
+    )
+    elapsed = time.monotonic() - started
+
+    assert packet["available"] is False
+    assert elapsed < 5.0
+    assert any(
+        "deadline" in attempt["reason"]
+        for attempt in packet["fallback_attempts"]
+    )
+
+
+@pytest.mark.asyncio
 async def test_bybit_alone_cannot_complete_packet_without_taker_volume():
     handler = _combined_handler(
         ("fapi.binance.com", _failing_handler),

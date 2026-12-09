@@ -53,13 +53,13 @@ def test_unknown_falls_back_to_volume_floor():
     scanner = _scanner()
     assert (
         scanner._temporary_scan_eligibility(
-            "MEME/USDT:USDT", 0.1, 2_000_000.0, suitability_status="UNKNOWN"
+            "MEME/USDT:USDT", 0.1, 500_000.0, suitability_status="UNKNOWN"
         )
         is True
     )
     assert (
         scanner._temporary_scan_eligibility(
-            "MEME/USDT:USDT", 0.1, 1_999_999.0, suitability_status="UNKNOWN"
+            "MEME/USDT:USDT", 0.1, 499_999.0, suitability_status="UNKNOWN"
         )
         is False
     )
@@ -68,7 +68,7 @@ def test_unknown_falls_back_to_volume_floor():
         scanner._temporary_scan_eligibility(
             "MEME/USDT:USDT",
             0.1,
-            1_700_000.0,
+            450_000.0,
             currently_eligible=True,
             suitability_status="UNKNOWN",
         )
@@ -78,7 +78,7 @@ def test_unknown_falls_back_to_volume_floor():
         scanner._temporary_scan_eligibility(
             "MEME/USDT:USDT",
             0.1,
-            1_500_000.0,
+            350_000.0,
             currently_eligible=True,
             suitability_status="UNKNOWN",
         )
@@ -89,11 +89,11 @@ def test_unknown_falls_back_to_volume_floor():
 def test_no_provider_keeps_exact_volume_behaviour():
     scanner = _scanner()
     assert (
-        scanner._temporary_scan_eligibility("MEME/USDT:USDT", 0.1, 1_999_999.0)
+        scanner._temporary_scan_eligibility("MEME/USDT:USDT", 0.1, 499_999.0)
         is False
     )
     assert (
-        scanner._temporary_scan_eligibility("MEME/USDT:USDT", 0.1, 2_000_000.0)
+        scanner._temporary_scan_eligibility("MEME/USDT:USDT", 0.1, 500_000.0)
         is True
     )
 

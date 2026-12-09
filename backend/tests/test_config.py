@@ -53,7 +53,7 @@ def test_lbank_execution_shadow_defaults_are_bounded_operational_values():
 
     assert (
         configured.lbank_execution_shadow_batch_size
-        == 8
+        == 16
     )
 
     assert (

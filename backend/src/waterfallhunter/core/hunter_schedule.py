@@ -20,15 +20,15 @@ _STATE_EVALUATION_INTERVAL_SECONDS = {
     "TRIGGERED": 15.0,
     "ARMED": 15.0,
     "PRE-TRIGGER": 30.0,
-    "FUEL-RICH": 90.0,
-    "WATCH": 150.0,
+    "FUEL-RICH": 45.0,
+    "WATCH": 60.0,
 }
 
 
 def evaluation_interval_seconds(state: object) -> float:
     """Return the runtime-only start-to-start evaluation budget for a state."""
     normalized = str(state or "WATCH").upper()
-    return _STATE_EVALUATION_INTERVAL_SECONDS.get(normalized, 150.0)
+    return _STATE_EVALUATION_INTERVAL_SECONDS.get(normalized, 60.0)
 
 
 class HunterDeadlineSchedule:
