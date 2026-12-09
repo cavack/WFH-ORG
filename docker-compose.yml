@@ -149,7 +149,7 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:9090:9090"
-    command: ["--web.external-url=${WFH_PROMETHEUS_EXTERNAL_URL:-http://127.0.0.1:9090/}"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--web.external-url=${WFH_PROMETHEUS_EXTERNAL_URL:-http://127.0.0.1:9090/}"]
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
@@ -239,7 +239,7 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:9093:9093"
-    command: ["--web.external-url=${WFH_ALERTMANAGER_EXTERNAL_URL:-http://127.0.0.1:9093/}"]
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager", "--web.external-url=${WFH_ALERTMANAGER_EXTERNAL_URL:-http://127.0.0.1:9093/}"]
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
