@@ -1115,6 +1115,53 @@ def test_deploy_rollback_pins_previous_running_images_before_loading_target_bund
     assert rollback.index("activate_rollback_image_override") < rollback.index("docker compose up -d")
 
 
+def test_first_deploy_skips_rollback_pinning_without_fabricating_previous_revision(tmp_path: Path) -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    main_sequence = _main_deploy_sequence(text)
+    assert (
+        'if previous_deployment_exists; then\n'
+        '  PREVIOUS_SHA="$(resolve_previous_revision)" || fail "unable to resolve the certified previous Production revision"\n'
+        '  pin_previous_running_images\n'
+        'else\n'
+        '  PREVIOUS_SHA=""\n'
+        '  log "first Production deployment: no previous deployment; rollback pinning skipped"\n'
+        'fi'
+    ) in main_sequence
+    assert "previous_revision=${PREVIOUS_SHA}" in text
+    assert 'PREVIOUS_SHA="${WFH_DEPLOY_SHA}"' not in text
+    assert "PREVIOUS_SHA=$WFH_DEPLOY_SHA" not in text
+
+    shell = _extract_shell_function(text, "previous_deployment_exists")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    existing = tmp_path / "existing-containers"
+
+    def run_probe() -> subprocess.CompletedProcess[str]:
+        harness = f'''
+STATE_DIR={shlex.quote(str(state_dir))}
+EXISTING={shlex.quote(str(existing))}
+docker() {{
+  if [[ "$1" == inspect && -f "$EXISTING" ]]; then
+    grep -qx -- "$2" "$EXISTING"
+    return $?
+  fi
+  return 1
+}}
+{shell}
+previous_deployment_exists
+'''
+        return subprocess.run(["bash", "-c", harness], text=True, capture_output=True, check=False)
+
+    assert run_probe().returncode != 0
+    existing.write_text("waterfall-frontend\n", encoding="utf-8")
+    assert run_probe().returncode == 0
+    existing.unlink()
+    (state_dir / "last-successful-deploy.txt").write_text(
+        "revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", encoding="utf-8"
+    )
+    assert run_probe().returncode == 0
+
+
 def test_successful_deploy_promotes_immutable_image_override_for_systemd_restarts() -> None:
     text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     main_sequence = _main_deploy_sequence(text)
