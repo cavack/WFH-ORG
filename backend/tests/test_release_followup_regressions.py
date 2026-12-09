@@ -115,8 +115,10 @@ def test_deploy_installs_validates_and_restores_canonical_nginx_edge() -> None:
     edge = text.split("verify_public_edge() {", maxsplit=1)[1].split(
         "}\n", maxsplit=1
     )[0]
-    assert "http://103.75.197.116/dashboard/" in edge
+    assert "https://103.75.197.116/dashboard/" in edge
     assert "curl" in edge
+    # -k is intentional: the edge certificate is self-signed.
+    assert " -k " in edge or " -k\n" in edge
 
     main_sequence = _main_deploy_sequence(text)
     health_index = main_sequence.index("verify_running_signal_only")
@@ -131,6 +133,37 @@ def test_deploy_installs_validates_and_restores_canonical_nginx_edge() -> None:
         "on_error() {", maxsplit=1
     )[0]
     assert "restore_host_integration_state" in cleanup
+
+
+def test_deploy_installs_self_signed_cert_and_basic_auth_before_nginx_test() -> None:
+    text = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert "install_nginx_tls_and_auth()" in text
+    helper = text.split("install_nginx_tls_and_auth() {", maxsplit=1)[1].split(
+        "}\n", maxsplit=1
+    )[0]
+    # Self-signed certificate for the IP edge (no domain for Let's Encrypt).
+    assert "openssl req -x509" in helper
+    assert '-subj "/CN=103.75.197.116"' in helper
+    assert "subjectAltName=IP:103.75.197.116" in helper
+    assert "/etc/nginx/ssl/waterfall.crt" in helper
+    assert "/etc/nginx/ssl/waterfall.key" in helper
+    assert "chmod 0600" in helper
+    assert "chmod 0644" in helper
+    # Basic-auth file copied verbatim from the host line file; fail closed
+    # when the line file is missing or empty.
+    assert "/etc/waterfallhunter/.htpasswd-line" in helper
+    assert "/etc/nginx/.htpasswd-waterfall" in helper
+    assert "cp --" in helper
+    assert "root:www-data" in helper
+    assert "0640" in helper
+    assert "missing or empty" in helper
+    # No htpasswd binary (none exists on the host) and no apache2-utils.
+    assert "htpasswd -" not in text
+    assert "apache2-utils" not in text
+    site = text.split("install_nginx_site() {", maxsplit=1)[1].split(
+        "}\n", maxsplit=1
+    )[0]
+    assert site.index("install_nginx_tls_and_auth") < site.index("nginx -t")
 
 
 def test_deploy_activates_canonical_systemd_units_before_final_success_certificate() -> None:
