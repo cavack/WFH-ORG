@@ -6,6 +6,8 @@ services:
       dockerfile: Dockerfile
     container_name: waterfall-backend
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
     env_file:
       - ${WFH_ENV_FILE:-.env}
     environment:
@@ -147,6 +149,7 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:9090:9090"
+    command: ["--web.external-url=https://103.75.197.116:9090/"]
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
@@ -185,6 +188,15 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:3001:3000"
+    env_file:
+      - ${WFH_ENV_FILE:-.env}
+    environment:
+      # The admin login comes from the host env file via env_file (same
+      # mechanism as the backend/watchdog), NOT via interpolation:
+      # plain `docker compose` is invoked without --env-file and there is no
+      # project .env, so an interpolated GF_SECURITY_ADMIN_USER would resolve
+      # to an empty string and Grafana would fall back to its default login.
+      GF_SERVER_ROOT_URL: https://103.75.197.116:3001/
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
@@ -223,6 +235,9 @@ services:
   alertmanager:
     image: prom/alertmanager@sha256:9e082985f56f4c8c9f724e18f2288c6708f472e56a5286b8863d080434ea065d
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:9093:9093"
+    command: ["--web.external-url=https://103.75.197.116:9093/"]
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m

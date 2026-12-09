@@ -2,7 +2,16 @@
 
 The public dashboard is the WaterfallHunter **Decision Terminal**, not a research ranking page and not an order-entry surface.
 
-Public edge: <http://103.75.197.116/dashboard>
+Public edge: <https://103.75.197.116/dashboard>
+
+All services are reachable by server IP over HTTPS with HTTP basic auth
+(the certificate is self-signed, so browsers will warn):
+
+- Dashboard: <https://103.75.197.116/dashboard>
+- Backend API: <https://103.75.197.116/api/>
+- Grafana: <https://103.75.197.116:3001/>
+- Prometheus: <https://103.75.197.116:9090/>
+- Alertmanager: <https://103.75.197.116:9093/>
 
 For the current time-bound Production snapshot, read [Current Status](CURRENT_STATUS.md).
 

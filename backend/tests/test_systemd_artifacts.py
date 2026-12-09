@@ -36,12 +36,58 @@ def test_healthcheck_timer_is_bounded_and_persistent() -> None:
     assert "Restart=always" not in service
 
 
-def test_nginx_template_exposes_only_frontend_loopback() -> None:
+def test_nginx_template_proxies_only_loopback_services() -> None:
     text = (ROOT / "deploy/nginx/waterfallhunter.conf").read_text(encoding="utf-8")
+    # Every proxied service is loopback-only; nginx is the only entry point.
     assert "proxy_pass http://127.0.0.1:3000;" in text
-    assert "127.0.0.1:8000" not in text
-    assert "127.0.0.1:9090" not in text
-    assert "127.0.0.1:3001" not in text
+    assert "proxy_pass http://127.0.0.1:8000;" in text
+    assert "proxy_pass http://127.0.0.1:3001;" in text
+    assert "proxy_pass http://127.0.0.1:9090;" in text
+    assert "proxy_pass http://127.0.0.1:9093;" in text
+    assert "0.0.0.0" not in text
+    assert "proxy_pass http://" in text
+    assert text.count("proxy_pass http://127.0.0.1:") == 5
+
+
+def test_nginx_template_protects_every_https_location_with_basic_auth() -> None:
+    text = (ROOT / "deploy/nginx/waterfallhunter.conf").read_text(encoding="utf-8")
+    # Four HTTPS servers (dashboard/API, Grafana, Prometheus, Alertmanager).
+    for port in ("443", "3001", "9090", "9093"):
+        assert f"listen {port} ssl;" in text
+    assert text.count("ssl_certificate /etc/nginx/ssl/waterfall.crt;") == 4
+    assert text.count("ssl_certificate_key /etc/nginx/ssl/waterfall.key;") == 4
+    # Every HTTPS location carries basic auth (5 locations total).
+    assert text.count('auth_basic "WaterfallHunter";') == 5
+    assert text.count("auth_basic_user_file /etc/nginx/.htpasswd-waterfall;") == 5
+    # Plain HTTP redirects to HTTPS (same port for the service ports).
+    assert "listen 80;" in text
+    assert "return 301 https://$host$request_uri;" in text
+    assert "return 301 https://$host:$server_port$request_uri;" in text
+    # Reachable by server IP; the lost domain stays only as a fallback name.
+    assert "server_name waterfall.booksreadlive.online 103.75.197.116;" in text
+    assert "default_server" not in text
+
+
+def test_compose_binds_only_loopback_ports_and_grafana_uses_env_file() -> None:
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "0.0.0.0" not in text
+    assert '"127.0.0.1:3000:3000"' in text
+    assert '"127.0.0.1:8000:8000"' in text
+    assert '"127.0.0.1:3001:3000"' in text
+    assert '"127.0.0.1:9090:9090"' in text
+    assert '"127.0.0.1:9093:9093"' in text
+    assert '"--web.external-url=https://103.75.197.116:9090/"' in text
+    assert '"--web.external-url=https://103.75.197.116:9093/"' in text
+    grafana = text.split("  grafana:", maxsplit=1)[1].split("\n  alertmanager:", maxsplit=1)[0]
+    assert "GF_SERVER_ROOT_URL: https://103.75.197.116:3001/" in grafana
+    # The Grafana admin login comes from the host env file via env_file.
+    # ${...} interpolation must NOT be used for it: plain `docker compose`
+    # is invoked without --env-file and there is no project .env, so those
+    # variables would interpolate to empty and Grafana would fall back to
+    # its default login.
+    assert "${WFH_ENV_FILE:-.env}" in grafana
+    assert "${GF_SECURITY_ADMIN_USER}" not in text
+    assert "${GF_SECURITY_ADMIN_PASSWORD}" not in text
 
 
 def test_compose_accepts_host_owned_environment_file() -> None:

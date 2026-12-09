@@ -364,6 +364,37 @@ activate_systemd_units() {
   systemctl is-active --quiet waterfallhunter-healthcheck.timer
 }
 
+install_nginx_tls_and_auth() {
+  # Self-signed certificate for the IP edge (no domain exists for
+  # Let's Encrypt). Generated once; reused on later deploys.
+  local cert="/etc/nginx/ssl/waterfall.crt"
+  local key="/etc/nginx/ssl/waterfall.key"
+  if [[ ! -f "$cert" || ! -f "$key" ]]; then
+    install -d -m 0755 /etc/nginx/ssl
+    openssl req -x509 -newkey rsa:2048 \
+      -keyout "$key" -out "$cert" -days 3650 -nodes \
+      -subj "/CN=103.75.197.116" -addext "subjectAltName=IP:103.75.197.116" \
+      || fail "self-signed edge certificate generation failed"
+    chown root:root "$key" "$cert"
+    chmod 0600 "$key"
+    chmod 0644 "$cert"
+  fi
+  # Basic-auth file for the edge. The host holds the htpasswd line at
+  # /etc/waterfallhunter/.htpasswd-line; copy it verbatim (no shell
+  # expansion, no htpasswd call — there is no htpasswd binary on the host).
+  # Fail closed when the line file is missing or empty.
+  local htpasswd_line="/etc/waterfallhunter/.htpasswd-line"
+  local htpasswd_file="/etc/nginx/.htpasswd-waterfall"
+  [[ -s "$htpasswd_line" ]] \
+    || fail "nginx basic-auth line file is missing or empty: $htpasswd_line"
+  cp -- "$htpasswd_line" "$htpasswd_file" \
+    || fail "nginx basic-auth file install failed"
+  chown root:www-data "$htpasswd_file"
+  chmod 0640 "$htpasswd_file"
+  [[ -s "$htpasswd_file" ]] \
+    || fail "nginx basic-auth file is empty after install: $htpasswd_file"
+}
+
 install_nginx_site() {
   local source="${WFH_DEPLOY_ROOT}/deploy/nginx/waterfallhunter.conf"
   local available="/etc/nginx/sites-available/waterfallhunter.conf"
@@ -373,6 +404,7 @@ install_nginx_site() {
   [[ -d /etc/nginx/sites-available && -d /etc/nginx/sites-enabled ]] \
     || fail "canonical Nginx site directories are unavailable"
   HOST_INTEGRATION_MUTATED=1
+  install_nginx_tls_and_auth
   install -m 0644 "$source" "$available"
   ln -sfn "$available" "$enabled"
   nginx -t >/dev/null
@@ -380,8 +412,10 @@ install_nginx_site() {
 }
 
 verify_public_edge() {
-  local public_url="${WFH_PUBLIC_EDGE_URL:-http://103.75.197.116/dashboard/}"
-  curl --fail --silent --show-error --location --max-time 15 \
+  local public_url="${WFH_PUBLIC_EDGE_URL:-https://103.75.197.116/dashboard/}"
+  # -k is intentional: the edge certificate is self-signed (no domain
+  # exists for Let's Encrypt), so curl cannot validate its chain.
+  curl --fail --silent --show-error --location --max-time 15 -k \
     --output /dev/null "$public_url"
 }
 
