@@ -39,6 +39,9 @@ def _seed_outcome(
     mfe=1.0,
     mae=0.5,
     comparison_kind="AGREE_ACCEPT",
+    details=None,
+    applied_leverage=None,
+    stop_loss=102.0,
 ):
     symbol = f"R{index}/USDT:USDT"
     db = DBAdapter(db_path)
@@ -54,20 +57,23 @@ def _seed_outcome(
     )
     assert db.update_candidate_state(symbol, "ARMED")
     ledger = LBankSignalLedger(db_path)
+    trigger_metrics = {
+        "exchange": "binance",
+        "mapped_symbol": symbol,
+        "position_setup": {
+            "entry_price": 100.0,
+            "stop_loss": stop_loss,
+            "take_profit_1": 98.0,
+            "take_profit_2": 96.0,
+        },
+    }
+    if applied_leverage is not None:
+        trigger_metrics["applied_leverage"] = applied_leverage
     signal_id = ledger.persist_trigger(
         symbol,
         "ARMED",
         score=90.0,
-        trigger_metrics={
-            "exchange": "binance",
-            "mapped_symbol": symbol,
-            "position_setup": {
-                "entry_price": 100.0,
-                "stop_loss": 102.0,
-                "take_profit_1": 98.0,
-                "take_profit_2": 96.0,
-            },
-        },
+        trigger_metrics=trigger_metrics,
         execution_suitability={
             "status": execution_status,
             "observational_only": True,
@@ -102,7 +108,7 @@ def _seed_outcome(
             "mae_pct": mae,
             "observed_candles": 1440,
             "expected_candles": 1440,
-            "details": {"test": True},
+            "details": details if details is not None else {"test": True},
         },
         source_exchange="binance",
         source_mapped_symbol=symbol,
@@ -325,3 +331,139 @@ def test_outcome_validation_api_is_read_only_and_parameter_locked(tmp_path):
     )
     assert rejected.status_code == 422
     assert rejected.json()["detail"]["allowed_parameters"] == []
+
+
+def _seed_suppressed_decision(
+    db_path, *, symbol, event_at, block_reasons=("SYMBOL_COOLDOWN_ACTIVE",)
+):
+    import json as _json
+    import sqlite3 as _sqlite3
+
+    packet = {
+        "contract_version": "entry_decision_v1",
+        "decision": "NO_TRADE",
+        "block_reasons": list(block_reasons),
+    }
+    with _sqlite3.connect(db_path, timeout=10.0) as conn:
+        conn.execute(
+            """
+            INSERT INTO entry_decision_events (
+                symbol, event_at, decision, lifecycle_state,
+                entry_readiness, evidence_coverage_pct, policy_version,
+                packet_json, packet_hash, created_at
+            ) VALUES (?, ?, 'NO_TRADE', 'WATCH', 50.0, 80.0, 'v1', ?, ?, ?)
+            """,
+            (
+                symbol,
+                event_at,
+                _json.dumps(packet, sort_keys=True),
+                "a" * 64,
+                event_at,
+            ),
+        )
+
+
+def test_postmortem_rules_section_counts_live_forward_test(tmp_path):
+    db_path = _database(tmp_path)
+    base = 1_700_000_000
+    _seed_outcome(
+        db_path,
+        index=1,
+        execution_status="SUITABLE",
+        triggered_at=base,
+        outcome_status="STOP_FIRST",
+        stop=True,
+        details={
+            "postmortem_rules": {
+                "stop_distance_pct": 2.0,
+                "stop_cap_pct": 3.0,
+                "stop_cap_compliant": True,
+                "applied_leverage": 5.0,
+                "liquidation_threshold_pct": 20.0,
+                "max_adverse_to_exit_pct": 2.0,
+                "would_liquidate": False,
+            },
+            "settlement": {"basis": "early"},
+        },
+        applied_leverage=5.0,
+    )
+    _seed_outcome(
+        db_path,
+        index=2,
+        execution_status="SUITABLE",
+        triggered_at=base + 1_000,
+        outcome_status="TIME_STOP",
+        details={
+            "postmortem_rules": {
+                "stop_distance_pct": 2.0,
+                "stop_cap_pct": 3.0,
+                "stop_cap_compliant": True,
+                "applied_leverage": 5.0,
+                "liquidation_threshold_pct": 20.0,
+                "max_adverse_to_exit_pct": 1.0,
+                "would_liquidate": False,
+            },
+            "settlement": {"basis": "matured"},
+        },
+        applied_leverage=5.0,
+    )
+    _seed_outcome(
+        db_path,
+        index=3,
+        execution_status="MARGINAL",
+        triggered_at=base + 2_000,
+        outcome_status="NO_LEVEL_HIT_24H",
+        stop_loss=125.0,
+        details={
+            "postmortem_rules": {
+                "stop_distance_pct": 25.0,
+                "stop_cap_pct": 3.0,
+                "stop_cap_compliant": False,
+                "applied_leverage": 5.0,
+                "liquidation_threshold_pct": 20.0,
+                "max_adverse_to_exit_pct": 21.0,
+                "would_liquidate": True,
+            }
+        },
+        applied_leverage=5.0,
+    )
+    _seed_suppressed_decision(db_path, symbol="R1/USDT:USDT", event_at=base + 500)
+    _seed_suppressed_decision(db_path, symbol="R2/USDT:USDT", event_at=base + 1_500)
+    _seed_suppressed_decision(
+        db_path,
+        symbol="R3/USDT:USDT",
+        event_at=base + 1_600,
+        block_reasons=("LOSS_CAP_ACTIVE",),
+    )
+
+    report = LBankExecutionOutcomeReport(db_path).build_report(now=2_000_000)
+    rules = report["postmortem_rules"]
+    assert rules["stop_cap_pct"] == 3.0
+    assert rules["settled_count"] == 3
+    assert rules["settlement_basis"] == {
+        "early": 1,
+        "matured": 1,
+        "unlabeled": 1,
+    }
+    assert rules["stop_cap_assessed_count"] == 3
+    assert rules["stop_cap_compliant_count"] == 2
+    assert rules["stop_cap_violation_count"] == 1
+    assert rules["stop_distance_pct"]["max"] == 25.0
+    assert rules["liquidation_assessed_count"] == 3
+    assert rules["would_liquidate_count"] == 1
+    assert rules["time_stop_count"] == 1
+    assert rules["stop_first_count"] == 1
+    assert rules["applied_leverage"]["assessed_count"] == 3
+    assert rules["applied_leverage"]["median"] == 5.0
+    assert rules["applied_leverage"]["max"] == 5.0
+    assert report["suppressed_decisions"]["count"] == 3
+    assert report["suppressed_decisions"]["by_reason"] == {
+        "SYMBOL_COOLDOWN_ACTIVE": 2,
+        "LOSS_CAP_ACTIVE": 1,
+    }
+    assert (
+        report["by_execution_status"]["SUITABLE"]["postmortem_rules"][
+            "settled_count"
+        ]
+        == 2
+    )

@@ -141,7 +141,11 @@ def test_entry_outcome_resolver_uses_exact_complete_lbank_window(monkeypatch):
     assert result is not None
     assert result["outcome_status"] == "OBSERVED"
     assert result["classification"] == "WIN"
-    assert result["raw_outcome_status"] == "TP1_ONLY_24H"
+    # Post-mortem time stop: TP1 is banked in minute 1, but the runner is
+    # closed at the 2h time stop instead of being held for the full 24h
+    # horizon, so the raw status is TP1_ONLY_TIME_STOP, not TP1_ONLY_24H.
+    assert result["raw_outcome_status"] == "TP1_ONLY_TIME_STOP"
+    assert result["outcome"]["time_stop_at"] == triggered_at + 7_200
     assert result["gross_r"] == 1.0
     assert result["net_r"] is None
     assert result["scientific_tier"] == "UNAVAILABLE"

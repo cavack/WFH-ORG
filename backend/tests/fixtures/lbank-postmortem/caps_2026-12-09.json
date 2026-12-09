@@ -1,0 +1,268 @@
+{
+  "caps_attribution": {
+    "baseline_caps_5pct_2pct": {
+      "caps_suppressed": 15,
+      "caps_suppressed_by_reason": {
+        "COIN_DAY_LOSS_CAP": 15
+      },
+      "equity_end": 159.33,
+      "fees": 5.37,
+      "gross": 14.71,
+      "liquidations": 0,
+      "max_drawdown_pct": 8.52,
+      "max_drawdown_usdt": 13.2,
+      "net": 9.33,
+      "stopped": 0,
+      "suppressed": 15,
+      "time_stopped": 0
+    },
+    "baseline_coin_only_2pct": {
+      "caps_suppressed": 15,
+      "caps_suppressed_by_reason": {
+        "COIN_DAY_LOSS_CAP": 15
+      },
+      "equity_end": 159.33,
+      "fees": 5.37,
+      "gross": 14.71,
+      "liquidations": 0,
+      "max_drawdown_pct": 8.52,
+      "max_drawdown_usdt": 13.2,
+      "net": 9.33,
+      "stopped": 0,
+      "suppressed": 15,
+      "time_stopped": 0
+    },
+    "baseline_day_only_5pct": {
+      "caps_suppressed": 9,
+      "caps_suppressed_by_reason": {
+        "DAY_LOSS_CAP": 9
+      },
+      "equity_end": 151.25,
+      "fees": 5.73,
+      "gross": 6.98,
+      "liquidations": 0,
+      "max_drawdown_pct": 8.78,
+      "max_drawdown_usdt": 14.56,
+      "net": 1.25,
+      "stopped": 0,
+      "suppressed": 9,
+      "time_stopped": 0
+    },
+    "stop_2pct_caps_5pct_2pct": {
+      "caps_suppressed": 4,
+      "caps_suppressed_by_reason": {
+        "COIN_DAY_LOSS_CAP": 4
+      },
+      "equity_end": 164.3,
+      "fees": 5.96,
+      "gross": 20.26,
+      "liquidations": 0,
+      "max_drawdown_pct": 6.28,
+      "max_drawdown_usdt": 9.69,
+      "net": 14.3,
+      "stopped": 32,
+      "suppressed": 4,
+      "time_stopped": 0
+    },
+    "stop_2pct_coin_only_2pct": {
+      "caps_suppressed": 4,
+      "caps_suppressed_by_reason": {
+        "COIN_DAY_LOSS_CAP": 4
+      },
+      "equity_end": 164.3,
+      "fees": 5.96,
+      "gross": 20.26,
+      "liquidations": 0,
+      "max_drawdown_pct": 6.28,
+      "max_drawdown_usdt": 9.69,
+      "net": 14.3,
+      "stopped": 32,
+      "suppressed": 4,
+      "time_stopped": 0
+    },
+    "stop_2pct_day_only_5pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 161.45,
+      "fees": 6.16,
+      "gross": 17.62,
+      "liquidations": 0,
+      "max_drawdown_pct": 6.28,
+      "max_drawdown_usdt": 9.69,
+      "net": 11.45,
+      "stopped": 35,
+      "suppressed": 0,
+      "time_stopped": 0
+    }
+  },
+  "caps_grid_all_rules_2pct": {
+    "day_10pct_coin_1pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 175.51,
+      "fees": 5.09,
+      "gross": 30.6,
+      "liquidations": 0,
+      "max_drawdown_pct": 2.01,
+      "max_drawdown_usdt": 3.1,
+      "net": 25.51,
+      "stopped": 8,
+      "suppressed": 25,
+      "time_stopped": 26
+    },
+    "day_10pct_coin_2pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 175.51,
+      "fees": 5.09,
+      "gross": 30.6,
+      "liquidations": 0,
+      "max_drawdown_pct": 2.01,
+      "max_drawdown_usdt": 3.1,
+      "net": 25.51,
+      "stopped": 8,
+      "suppressed": 25,
+      "time_stopped": 26
+    },
+    "day_2pct_coin_1pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 175.51,
+      "fees": 5.09,
+      "gross": 30.6,
+      "liquidations": 0,
+      "max_drawdown_pct": 2.01,
+      "max_drawdown_usdt": 3.1,
+      "net": 25.51,
+      "stopped": 8,
+      "suppressed": 25,
+      "time_stopped": 26
+    },
+    "day_2pct_coin_2pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 175.51,
+      "fees": 5.09,
+      "gross": 30.6,
+      "liquidations": 0,
+      "max_drawdown_pct": 2.01,
+      "max_drawdown_usdt": 3.1,
+      "net": 25.51,
+      "stopped": 8,
+      "suppressed": 25,
+      "time_stopped": 26
+    },
+    "day_5pct_coin_1pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 175.51,
+      "fees": 5.09,
+      "gross": 30.6,
+      "liquidations": 0,
+      "max_drawdown_pct": 2.01,
+      "max_drawdown_usdt": 3.1,
+      "net": 25.51,
+      "stopped": 8,
+      "suppressed": 25,
+      "time_stopped": 26
+    },
+    "day_5pct_coin_2pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 175.51,
+      "fees": 5.09,
+      "gross": 30.6,
+      "liquidations": 0,
+      "max_drawdown_pct": 2.01,
+      "max_drawdown_usdt": 3.1,
+      "net": 25.51,
+      "stopped": 8,
+      "suppressed": 25,
+      "time_stopped": 26
+    }
+  },
+  "dataset": {
+    "csv": "/home/hatch/workspace/lbank-perps-postmortem-2026-12-08.csv",
+    "positions": 143,
+    "rows": 209,
+    "symbols": 45
+  },
+  "generated": "2026-12-09",
+  "sized_variants": {
+    "all_rules_2pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 175.51,
+      "fees": 5.09,
+      "gross": 30.6,
+      "liquidations": 0,
+      "max_drawdown_pct": 2.01,
+      "max_drawdown_usdt": 3.1,
+      "net": 25.51,
+      "stopped": 8,
+      "suppressed": 25,
+      "time_stopped": 26
+    },
+    "all_rules_3pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 173.78,
+      "fees": 5.37,
+      "gross": 29.15,
+      "liquidations": 0,
+      "max_drawdown_pct": 1.66,
+      "max_drawdown_usdt": 2.53,
+      "net": 23.78,
+      "stopped": 3,
+      "suppressed": 18,
+      "time_stopped": 31
+    },
+    "baseline_no_rules": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 130.44,
+      "fees": 5.89,
+      "gross": -13.67,
+      "liquidations": 0,
+      "max_drawdown_pct": 17.09,
+      "max_drawdown_usdt": 26.89,
+      "net": -19.56,
+      "stopped": 0,
+      "suppressed": 0,
+      "time_stopped": 0
+    },
+    "stop_2pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 161.45,
+      "fees": 6.16,
+      "gross": 17.62,
+      "liquidations": 0,
+      "max_drawdown_pct": 6.28,
+      "max_drawdown_usdt": 9.69,
+      "net": 11.45,
+      "stopped": 35,
+      "suppressed": 0,
+      "time_stopped": 0
+    },
+    "stop_3pct": {
+      "caps_suppressed": 0,
+      "caps_suppressed_by_reason": {},
+      "equity_end": 163.74,
+      "fees": 6.26,
+      "gross": 19.99,
+      "liquidations": 0,
+      "max_drawdown_pct": 6.42,
+      "max_drawdown_usdt": 10.08,
+      "net": 13.74,
+      "stopped": 21,
+      "suppressed": 0,
+      "time_stopped": 0
+    }
+  },
+  "sizing": {
+    "deploy_fraction": 0.25,
+    "initial_equity_usdt": 150.0,
+    "note": "notional = 25% of current equity, compounding"
+  }
+}

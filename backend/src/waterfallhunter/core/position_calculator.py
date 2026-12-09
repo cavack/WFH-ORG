@@ -4,6 +4,19 @@ from typing import Dict, Any
 
 logger = logging.getLogger("WaterfallHunter.PositionCalculator")
 
+# Post-mortem stop policy (LBank USDT-perp short positions, 2026-09-14..2026-10-14,
+# 143 FIFO positions; see the post-mortem record
+# `lbank-perps-postmortem-2026-12-08.md`):
+# - a 2% stop turned the period to +45.41 USDT (best) and a 3% stop to +33.27
+#   with zero winning closes killed; 5% and 8% stops still lost money;
+# - therefore the structural short stop distance is capped at 3%, with the
+#   2% default (already the fallback when no recent high exists) as the
+#   preferred distance. A stop derived from a distant recent high must never
+#   widen past the cap: the cap is applied before the risk/TP math and
+#   re-enforced after tick alignment so the persisted stop never exceeds it.
+MAX_STOP_DISTANCE_PCT = 3.0
+PREFERRED_STOP_DISTANCE_PCT = 2.0
+
 class PositionCalculator:
     def __init__(self, taker_fee_pct=0.06, slippage_pct=None, funding_pct=0.01, target_buffer_pct=0.05, target_rr=2.0, default_capital_usdt=50.0):
         self.fee_pct = taker_fee_pct
@@ -36,6 +49,13 @@ class PositionCalculator:
         if not step_size or step_size <= 0:
             return round(amount, 2)
         return float(format(math.floor(amount / step_size) * step_size, '.8f'))
+
+    @staticmethod
+    def _floor_to_tick(value: float, tick_size: float) -> float:
+        """Round down to the exchange tick so a capped level never exceeds it."""
+        if not tick_size or tick_size <= 0:
+            return math.floor(value * 1_000_000) / 1_000_000
+        return float(format(math.floor(value / tick_size) * tick_size, '.8f'))
 
     @staticmethod
     def _precision_to_increment(precision: Any) -> float:
@@ -85,9 +105,14 @@ class PositionCalculator:
 
         # محاسبه استاپلاس (بر اساس سقف قبلی یا ۲ درصد پیش‌فرض)
         if not recent_high or recent_high <= net_entry_price:
-            base_sl = net_entry_price * 1.02
+            base_sl = net_entry_price * (1 + PREFERRED_STOP_DISTANCE_PCT / 100.0)
         else:
             base_sl = recent_high * 1.002
+        # Post-mortem stop cap: a structural stop derived from a distant
+        # recent high must never widen past MAX_STOP_DISTANCE_PCT. The cap is
+        # applied here so the risk/TP math below is computed from the capped
+        # stop, and re-enforced after tick alignment.
+        base_sl = min(base_sl, net_entry_price * (1 + MAX_STOP_DISTANCE_PCT / 100.0))
 
         sl_price = self.avoid_round_level(base_sl, is_tp=False)
 
@@ -142,6 +167,16 @@ class PositionCalculator:
         sl_aligned = self.align_to_tick(sl_price, tick_size)
         tp1_aligned = self.align_to_tick(tp1_price, tick_size)
         tp2_aligned = self.align_to_tick(tp2_price, tick_size)
+        # Re-enforce the post-mortem stop cap after round-level avoidance and
+        # tick alignment: the persisted stop never exceeds entry + 3%.
+        stop_cap = entry_aligned * (1 + MAX_STOP_DISTANCE_PCT / 100.0)
+        if sl_aligned > stop_cap:
+            sl_aligned = self._floor_to_tick(stop_cap, tick_size)
+            # Keep the reported risk exact for the final aligned stop.
+            capped_exit_slippage = sl_aligned * (1 + (exit_slippage / 100))
+            capped_exit_fee = capped_exit_slippage * (self.fee_pct / 100)
+            risk_per_coin = (capped_exit_slippage + capped_exit_fee) - net_entry_price
+            risk_pct = (risk_per_coin / net_entry_price) * 100
         # A coarse tick can collapse the aligned targets into each other,
         # past the entry, or round the stop onto the entry even when the raw
         # levels and risk math were valid.

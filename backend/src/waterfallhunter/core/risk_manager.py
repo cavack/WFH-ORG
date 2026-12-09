@@ -23,10 +23,46 @@ class LeverageUnavailableError(ValueError):
 
 
 class LeverageNotRecommendedError(ValueError):
-    """Complete inputs imply that leverage of at least 4x is not recommended."""
+    """Complete inputs imply that leverage of at least 3x is not recommended."""
 
 
-LEVERAGE_POLICY_VERSION = "adaptive_signal_leverage_v2"
+LEVERAGE_POLICY_VERSION = "adaptive_signal_leverage_v3"
+
+# Post-mortem leverage policy (LBank USDT-perp short positions, 2026-09-14..2026-10-14,
+# 143 FIFO positions, 48 memecoin/alt symbols; see the post-mortem record
+# `lbank-perps-postmortem-2026-12-08.md`):
+# - the six liquidations (-279.69 USDT) came from implied leverage ~8-11x
+#   (one WAL event 50x); every liquidation followed an adverse move of only
+#   +6.5% to +12.4% from average entry, and the worst adverse excursion in
+#   the whole month was +16.06% (WAL, 2026-10-14);
+# - leverage 5x or lower (liquidation threshold ~20%) avoids ALL six
+#   liquidations, and 3x (~33% threshold) holds twice the worst observed move;
+# - the old 4x-18x range is therefore replaced by 3x-5x: 5x is the hard cap
+#   and 3x is the conservative tier. The 4x floor was too narrow once the cap
+#   moved to 5x, so the floor drops to 3x to keep a meaningful tier spread.
+MIN_LEVERAGE = 3
+MAX_LEVERAGE = 5
+
+
+def liquidation_threshold_pct(leverage: float) -> float:
+    """Adverse-move percent that exhausts isolated margin at `leverage`.
+
+    Shared rule-engine helper: the same threshold is used by the live
+    advisory bounds and by historical replay to decide whether a position
+    would have liquidated. Maintenance margin and fees make the true
+    threshold slightly lower, so this is an upper bound on survival room.
+    """
+    if not math.isfinite(leverage) or leverage <= 0:
+        raise ValueError("leverage must be a positive finite number")
+    return 100.0 / float(leverage)
+
+
+def would_liquidate(max_adverse_pct: float, leverage: float) -> bool:
+    """Whether a position whose worst adverse excursion was `max_adverse_pct`
+    would have liquidated at `leverage` (isolated margin, no stop)."""
+    if not math.isfinite(max_adverse_pct):
+        raise ValueError("max_adverse_pct must be finite")
+    return max_adverse_pct >= liquidation_threshold_pct(leverage)
 
 
 def _normalized_leverage_causal_input(
@@ -75,12 +111,20 @@ def recommend_signal_leverage(
     metrics: Dict[str, Any],
     execution_suitability: Dict[str, Any] | None = None,
 ) -> int:
-    """Return an evidence-bound SIGNAL_ONLY leverage recommendation from 4x to 18x.
+    """Return an evidence-bound SIGNAL_ONLY leverage recommendation from 3x to 5x.
 
     The recommendation is the minimum of independent score, structural-stop,
     volatility, execution-friction, and execution-suitability ceilings. It is
-    intentionally symbol-agnostic. A bound below 4x means leveraged exposure is
+    intentionally symbol-agnostic. A bound below 3x means leveraged exposure is
     not recommended; it is not a canonical signal/lifecycle gate.
+
+    The 3x-5x range is the post-mortem policy (see LEVERAGE_POLICY_VERSION):
+    5x caps liquidation room at a ~20% adverse move, above the worst observed
+    +16.06% excursion, and 3x is the conservative tier at ~33% room. The
+    stop ceiling encodes "a stopped trade loses at most ~10% of its isolated
+    margin" (leverage x stop distance <= 10%): a 2% stop permits 5x, a 3%
+    stop lands on the conservative 3x tier, and a stop wider than ~3.33%
+    recommends no leverage at all, which dovetails with the 3% stop cap.
     """
     if not isinstance(metrics, dict):
         raise LeverageUnavailableError("signal metrics unavailable for leverage")
@@ -126,20 +170,23 @@ def recommend_signal_leverage(
     atr_pct = max(atr_values)
     friction_pct = max(spread, slippage, exit_slippage or slippage)
 
-    score_bound = math.floor(4.0 + ((score - 85.0) / 15.0) * 14.0)
-    stop_bound = math.floor(36.0 / stop_distance_pct)
-    volatility_bound = math.floor(18.0 / (1.0 + max(atr_pct - 0.5, 0.0) / 2.5))
+    score_bound = math.floor(3.0 + ((score - 85.0) / 15.0) * 2.0)
+    stop_bound = math.floor(10.0 / stop_distance_pct)
+    volatility_bound = min(
+        MAX_LEVERAGE,
+        math.floor(18.0 / (1.0 + max(atr_pct - 0.5, 0.0) / 2.5)),
+    )
 
     if friction_pct <= 0.05:
-        execution_bound = 18
+        execution_bound = 5
     elif friction_pct <= 0.10:
-        execution_bound = 15
+        execution_bound = 5
     elif friction_pct <= 0.15:
-        execution_bound = 12
+        execution_bound = 4
     elif friction_pct <= 0.22:
-        execution_bound = 9
+        execution_bound = 4
     elif friction_pct <= 0.30:
-        execution_bound = 6
+        execution_bound = 3
     else:
         execution_bound = 3
 
@@ -147,7 +194,7 @@ def recommend_signal_leverage(
     suitability_status = str(suitability.get("status") or "UNKNOWN").upper()
     if suitability.get("available") is False or suitability_status == "UNKNOWN":
         raise LeverageUnavailableError("execution suitability evidence unavailable for leverage")
-    suitability_bounds = {"SUITABLE": 18, "MARGINAL": 10, "POOR": 4}
+    suitability_bounds = {"SUITABLE": 5, "MARGINAL": 4, "POOR": 3}
     if suitability_status not in suitability_bounds:
         raise LeverageUnavailableError("execution suitability status invalid for leverage")
     suitability_bound = suitability_bounds[suitability_status]
@@ -156,7 +203,7 @@ def recommend_signal_leverage(
     if position_status.startswith("REJECTED"):
         raise LeverageNotRecommendedError("position setup rejected by execution constraints")
     if score < 85.0:
-        raise LeverageNotRecommendedError("complete evidence score implies leverage below 4x")
+        raise LeverageNotRecommendedError("complete evidence score implies leverage below 3x")
 
     constraints = (
         metrics.get("market_constraints")
@@ -166,11 +213,15 @@ def recommend_signal_leverage(
     exchange_max = _finite_number(constraints.get("maximum_leverage"))
     if exchange_max is None:
         exchange_max = _finite_number(suitability.get("maximum_leverage"))
-    exchange_bound = math.floor(exchange_max) if exchange_max is not None and exchange_max > 0 else 18
+    exchange_bound = (
+        min(MAX_LEVERAGE, math.floor(exchange_max))
+        if exchange_max is not None and exchange_max > 0
+        else MAX_LEVERAGE
+    )
 
-    raw = min(18, score_bound, stop_bound, volatility_bound, execution_bound, suitability_bound, exchange_bound)
-    if raw < 4:
-        raise LeverageNotRecommendedError("independent risk bound requires leverage below 4x")
+    raw = min(MAX_LEVERAGE, score_bound, stop_bound, volatility_bound, execution_bound, suitability_bound, exchange_bound)
+    if raw < MIN_LEVERAGE:
+        raise LeverageNotRecommendedError("independent risk bound requires leverage below 3x")
     return int(raw)
 
 
@@ -189,8 +240,8 @@ def build_signal_leverage_advisory(
     normalized_decision = str(decision_status or "").upper() or None
     base = {
         "policy_version": LEVERAGE_POLICY_VERSION,
-        "minimum": 4,
-        "maximum": 18,
+        "minimum": MIN_LEVERAGE,
+        "maximum": MAX_LEVERAGE,
         "symbol_agnostic": True,
         "signal_only": True,
         "advisory_only": True,

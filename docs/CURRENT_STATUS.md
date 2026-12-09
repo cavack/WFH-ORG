@@ -105,3 +105,15 @@ When work resumes:
 ## Documentation/runtime distinction
 
 GitHub `main` may advance after the Production application revision because documentation-only finalization commits do not deploy the application. Always compare the current repository SHA with the runtime revision before making a release claim.
+
+
+## Addendum — post-mortem risk policy (2026-12-09, NOT_DEPLOYED)
+
+The 2026-09-09 snapshot above is unchanged; this addendum records a later policy change that exists only on local branch `postmortem-hardening-2026-12-09` (unpushed, no PR, no Production change). Do not read it as current Production behavior.
+
+- `entry_policy_v1` → `entry_policy_v2`: structural short stop distance capped at 3% (2% preferred default); a wider stop fails closed with `STOP_DISTANCE_ABOVE_POLICY_CAP`.
+- Leverage advisory `adaptive_signal_leverage_v2` (4x–18x) → `adaptive_signal_leverage_v3` (3x–5x); 5x hard cap, 3x conservative tier.
+- New per-symbol cool-down: one `STOP_FIRST` loss per symbol per UTC day, plus a four-hour suppression after a `LIQUIDATION` outcome (`SYMBOL_COOLDOWN_ACTIVE`).
+- New time stop: open outcome positions close after two hours (`TIME_STOP` / `TP1_ONLY_TIME_STOP`).
+- New two-mode backtest design (`docs/backtest-two-mode-design.md`): historical Backtest Lab replay of the LBank Sep–Oct 2026 sample and live forward-test, sharing one rule engine in `core/`.
+- Evidence: LBank USDT-perp post-mortem (143 short positions, 2026-09-14..2026-10-14); stop counterfactual +45.41 USDT at 2%, +33.27 USDT at 3%; leverage 5x or lower avoids all six liquidations. Full detail in `docs/DECISION_ENGINE.md` and the Model Change Ledger.

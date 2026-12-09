@@ -1370,33 +1370,32 @@ class WebSocketManager:
         if method_name == "un_watch_order_book":
             topic = "orderbook"
             swap_channel = "unsub.depth"
-            spot_channel = f"spot@public.aggre.depth.v3.api.pb@100ms@{market_id}"
         elif method_name == "un_watch_ticker":
             topic = "ticker"
             swap_channel = "unsub.ticker"
-            spot_channel = f"spot@public.aggre.bookTicker.v3.api.pb@100ms@{market_id}"
         elif method_name == "un_watch_trades":
             topic = "trades"
             swap_channel = "unsub.deal"
-            spot_channel = f"spot@public.aggre.deals.v3.api.pb@100ms@{market_id}"
         else:
             raise ValueError(f"Unsupported MEXC unwatch method: {method_name}")
 
         message_hash = f"unsubscribe:{topic}:{unified_symbol}"
         if is_spot:
-            url = exchange.urls["api"]["ws"]["spot"]
-            worker = asyncio.create_task(
-                exchange.watch_spot_public(
-                    spot_channel, message_hash, {"unsubscribed": True}
-                )
+            # Futures-only (Has's rule, audit 2026-12-09): the MEXC
+            # unwatch path must never touch a spot market. A spot symbol
+            # here means a spot subscription was created somewhere it
+            # should not have been — fail closed instead of silently
+            # unsubscribing from the spot channel.
+            raise ValueError(
+                f"MEXC unwatch refused for spot market {unified_symbol}: "
+                "futures-only"
             )
-        else:
-            url = exchange.urls["api"]["ws"]["swap"]
-            worker = asyncio.create_task(
-                exchange.watch_swap_public(
-                    swap_channel, message_hash, {"symbol": market_id}, {}
-                )
+        url = exchange.urls["api"]["ws"]["swap"]
+        worker = asyncio.create_task(
+            exchange.watch_swap_public(
+                swap_channel, message_hash, {"symbol": market_id}, {}
             )
+        )
 
         client = exchange.client(url)
         registration_timeout = min(1.0, self.retirement_timeout_seconds)

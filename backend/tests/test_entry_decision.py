@@ -1,3 +1,5 @@
+import pytest
+
 from waterfallhunter.core.entry_decision import (
     EntryDecisionPolicy,
     build_entry_decision,
@@ -46,8 +48,8 @@ def test_strong_fresh_setup_is_entry_ready() -> None:
 def test_entry_decision_persists_leverage_causal_input_packet() -> None:
     metrics = strong_metrics()
     metrics["leverage_advisory"] = {
-        "status": "AVAILABLE", "leverage": 8,
-        "policy_version": "adaptive_signal_leverage_v2", "reason": None,
+        "status": "AVAILABLE", "leverage": 5,
+        "policy_version": "adaptive_signal_leverage_v3", "reason": None,
         "execution_suitability_input": {"status": "SUITABLE", "maximum_leverage": 12},
         "causal_input": {
             "score": 92.0,
@@ -694,3 +696,49 @@ def test_stale_evidence_precedes_anti_chase_late_classification() -> None:
     assert packet["decision"] == "NO_TRADE"
     assert "STALE_ANALYSIS" in packet["block_reasons"]
     assert "ANTI_CHASE_HARD_BLOCK" not in packet["block_reasons"]
+
+
+# Post-mortem stop cap (LBank USDT-perp short positions, 2026-09-14..2026-10-14):
+# a 2% stop turned the period to +45.41 USDT and a 3% stop to +33.27 with
+# zero winning closes killed, while 5% and 8% stops still lost money.
+
+
+def test_stop_at_three_percent_is_allowed_and_reported() -> None:
+    packet = decide(strong_metrics())
+    assert packet["decision"] == "ENTRY_READY"
+    assert packet["stop_distance_pct"] == pytest.approx(3.0, abs=1e-6)
+    assert packet["stop_distance_cap_pct"] == 3.0
+    assert packet["policy_version"] == "entry_policy_v2"
+
+
+def test_stop_wider_than_three_percent_fails_closed() -> None:
+    metrics = strong_metrics()
+    metrics["position_setup"]["stop_loss"] = 0.104  # 4% above entry
+    packet = decide(metrics)
+    assert packet["decision"] == "NO_TRADE"
+    assert packet["hard_blocked"] is True
+    assert "STOP_DISTANCE_ABOVE_POLICY_CAP" in packet["block_reasons"]
+    assert packet["trade_plan"] is None
+    assert packet["stop_distance_pct"] == pytest.approx(4.0, abs=1e-6)
+
+
+def test_two_percent_stop_is_the_preferred_distance() -> None:
+    metrics = strong_metrics()
+    metrics["position_setup"]["stop_loss"] = 0.102  # 2% above entry
+    packet = decide(metrics)
+    assert packet["decision"] == "ENTRY_READY"
+    assert packet["stop_distance_pct"] == pytest.approx(2.0, abs=1e-6)
+
+
+def test_suppressed_symbol_fails_closed_with_cooldown_reason() -> None:
+    packet = build_entry_decision(
+        strong_metrics(),
+        "PRE-TRIGGER",
+        evaluated_at=1_788_000_000,
+        analysis_age_seconds=10.0,
+        reference_age_seconds=3.0,
+        suppressed=True,
+    )
+    assert packet["decision"] == "NO_TRADE"
+    assert packet["hard_blocked"] is True
+    assert "SYMBOL_COOLDOWN_ACTIVE" in packet["block_reasons"]

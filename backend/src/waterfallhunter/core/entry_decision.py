@@ -10,6 +10,10 @@ import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from waterfallhunter.core.position_calculator import (
+    MAX_STOP_DISTANCE_PCT,
+    PREFERRED_STOP_DISTANCE_PCT,
+)
 from waterfallhunter.core.strict_provider_independent import (
     FeatureAvailability,
     FeatureDependency,
@@ -21,7 +25,7 @@ from waterfallhunter.core.strict_provider_independent import (
 
 @dataclass(frozen=True, slots=True)
 class EntryDecisionPolicy:
-    version: str = "entry_policy_v1"
+    version: str = "entry_policy_v2"
     forming_minimum: float = 55.0
     entry_ready_minimum: float = 78.0
     max_analysis_age_seconds: float = 180.0
@@ -29,6 +33,16 @@ class EntryDecisionPolicy:
     anti_chase_hard_block_atr: float = 1.2
     maximum_spread_pct: float = 0.30
     maximum_slippage_pct: float = 0.30
+    # Post-mortem stop policy (LBank USDT-perp short positions, 2026-09-14..2026-10-14):
+    # a 2% stop turned the period to +45.41 USDT and a 3% stop to +33.27 with
+    # zero winning closes killed, while 5% and 8% stops still lost money. The
+    # structural short stop distance is therefore capped at 3%, with 2% the
+    # preferred distance. A setup whose stop sits wider than the cap fails
+    # closed (NO_TRADE with STOP_DISTANCE_ABOVE_POLICY_CAP) instead of
+    # emitting ENTRY_READY. The values are the shared constants from
+    # core.position_calculator, not copies (audit 2026-12-09).
+    maximum_stop_distance_pct: float = MAX_STOP_DISTANCE_PCT
+    preferred_stop_distance_pct: float = PREFERRED_STOP_DISTANCE_PCT
 
 
 def _record(value: Any) -> dict[str, Any]:
@@ -319,7 +333,7 @@ def _leverage_advisory(metrics: dict[str, Any]) -> dict[str, Any] | None:
         return None
     leverage = _finite(advisory.get("leverage"))
     if status == "AVAILABLE":
-        if leverage is None or leverage < 4 or leverage > 18:
+        if leverage is None or leverage < 3 or leverage > 5:
             return None
     else:
         leverage = None
@@ -344,6 +358,17 @@ def _leverage_advisory(metrics: dict[str, Any]) -> dict[str, Any] | None:
 def project_leverage_advisory(metrics: dict[str, Any]) -> dict[str, Any] | None:
     """Return the bounded leverage advisory persisted with a canonical decision."""
     return _leverage_advisory(metrics)
+
+
+def _stop_distance_pct(entry_price: float, stop_loss: float) -> float | None:
+    """Structural short stop distance in percent, or None for invalid inputs.
+
+    Shared with the historical replay: the same distance definition decides
+    whether a setup breaches the post-mortem 3% stop cap.
+    """
+    if entry_price <= 0 or stop_loss <= entry_price:
+        return None
+    return (stop_loss - entry_price) / entry_price * 100.0
 
 
 def _trade_plan(metrics: dict[str, Any]) -> dict[str, Any] | None:
@@ -868,6 +893,8 @@ def build_entry_decision(
     policy: EntryDecisionPolicy | None = None,
     lifecycle_id: int | None = None,
     previous_decision: dict[str, Any] | None = None,
+    suppressed: bool = False,
+    suppression_block_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
     policy = policy or EntryDecisionPolicy()
     if lifecycle_id is not None and (
@@ -899,14 +926,38 @@ def build_entry_decision(
     coverage_pct = round(_clamp(available_weight, 0.0, 100.0), 2)
     trade_plan = _trade_plan(metrics)
     trade_plan_ok = trade_plan is not None
+    stop_distance_pct = None
+    if trade_plan_ok:
+        stop_distance_pct = _stop_distance_pct(
+            float(trade_plan["entry_price"]), float(trade_plan["stop_loss"])
+        )
     if not trade_plan_ok:
         reasons.append("TRADE_PLAN_UNAVAILABLE")
+    elif stop_distance_pct is not None and stop_distance_pct > policy.maximum_stop_distance_pct + 1e-9:
+        # Post-mortem stop cap: a setup whose structural stop sits wider
+        # than 3% fails closed instead of emitting ENTRY_READY. The plan is
+        # dropped from the packet so no downstream consumer can act on it.
+        block_reasons.append("STOP_DISTANCE_ABOVE_POLICY_CAP")
+        trade_plan = None
+        trade_plan_ok = False
     elif (
         isinstance(trade_plan.get("expires_at"), int)
         and not isinstance(trade_plan.get("expires_at"), bool)
         and evaluated_at >= int(trade_plan["expires_at"])
     ):
         block_reasons.append("TRADE_PLAN_EXPIRED")
+    if suppressed:
+        # Per-symbol cool-down after a liquidation/loss outcome (see
+        # core/symbol_cooldown.py) and per-day / per-coin-per-day loss
+        # caps (see core/loss_caps.py): SIGNAL_ONLY suppression of
+        # ENTRY_READY. The caller decides suppression from the outcome
+        # store; this flag only carries the verdict into the decision
+        # packet. The block reasons name the active suppression(s);
+        # when the caller does not name them, the cool-down reason is
+        # kept so existing callers behave exactly as before.
+        block_reasons.extend(
+            suppression_block_reasons or ["SYMBOL_COOLDOWN_ACTIVE"]
+        )
 
     decision = _base_decision(
         block_reasons=block_reasons, anti_chase_late=anti_chase_late,
@@ -953,6 +1004,8 @@ def build_entry_decision(
         "evidence_summary": _evidence_summary(metrics),
         "provider_independence": provider_independence_from_metrics(metrics),
         "trade_plan": trade_plan,
+        "stop_distance_pct": stop_distance_pct,
+        "stop_distance_cap_pct": policy.maximum_stop_distance_pct,
         "policy": asdict(policy),
     }
     leverage_advisory = _leverage_advisory(metrics)
