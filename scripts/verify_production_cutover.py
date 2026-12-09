@@ -19,6 +19,22 @@ CORE_CONTAINERS = ("waterfall-backend", "waterfall-frontend", "waterfall-watchdo
 FAILURES_BEFORE_RECOVERY = 3
 RECOVERY_COOLDOWN_SECONDS = 600
 MAX_RECOVERIES_PER_HOUR = 3
+# Bounded recovery (2026-12-09 incident): the healthcheck may ONLY recreate
+# the single unhealthy backend service. It must never stop/remove healthy
+# services, never run `docker compose down`, never remove/recreate networks,
+# and never run a full-stack `up`. The old full-stack
+# `up -d --remove-orphans` reconciled the whole stack against a changed
+# compose file while a manually-created ollama container held the
+# application network: the command failed midway after healthy containers
+# had already been stopped and disconnected, and the retry logic re-ran it
+# every minute because failed attempts consumed no budget and set no
+# cooldown. Every attempt (success or failure) now consumes budget, sets
+# the cooldown, and is logged; repeated failure latches a block that only
+# a healthy observation clears.
+RECOVERY_SERVICE = "waterfall-backend"
+RECOVERY_VERIFY_TIMEOUT_SECONDS = 45
+RECOVERY_VERIFY_INTERVAL_SECONDS = 5
+MAX_RECOVERY_ACTIONS_LOG = 20
 DOCKER_BIN = "/usr/bin/docker"
 GIT_BIN = "/usr/bin/git"
 CANONICAL_PROJECT_DIR = Path("/srv/waterfallhunter/app")
@@ -338,7 +354,72 @@ def _load_state() -> dict[str, object]:
             return data
     except (OSError, ValueError):
         pass
-    return {"consecutive_failures": 0, "recoveries": [], "last_recovery_at": 0.0}
+    return {
+        "consecutive_failures": 0,
+        "recoveries": [],
+        "last_recovery_at": 0.0,
+        "recovery_blocked": False,
+        "recovery_actions": [],
+    }
+
+
+def _backend_status(snapshot: dict[str, object]) -> str | None:
+    """Backend health status from a snapshot, or None when unknown."""
+    services = snapshot.get("services")
+    if not isinstance(services, dict):
+        return None
+    status = services.get(RECOVERY_SERVICE)
+    return status if isinstance(status, str) else None
+
+
+def _recovery_attempts(state: dict[str, object], now: float) -> list[float]:
+    """Recovery attempt timestamps inside the last hour.
+
+    Every attempt counts (success or failure): the 2026-12-09 outage
+    retried a failing command every minute because only successes were
+    counted.
+    """
+    attempts: list[float] = []
+    for value in state.get("recoveries", []):
+        try:
+            stamp = float(value)
+        except (TypeError, ValueError):
+            continue
+        if now - stamp < 3600:
+            attempts.append(stamp)
+    return attempts
+
+
+def _record_recovery_action(
+    state: dict[str, object], action: dict[str, object]
+) -> None:
+    actions = state.get("recovery_actions")
+    if not isinstance(actions, list):
+        actions = []
+    actions.append(action)
+    state["recovery_actions"] = actions[-MAX_RECOVERY_ACTIONS_LOG:]
+
+
+def _verify_backend_recovered(
+    project_dir: Path, env_file: Path
+) -> tuple[bool, dict[str, object]]:
+    """Poll only the backend until Docker-healthy, then take one full snapshot.
+
+    Returns (backend_healthy, final_full_snapshot). Polling the single
+    service keeps each check cheap; the final full snapshot is the verdict
+    on the whole stack.
+    """
+    deadline = time.time() + RECOVERY_VERIFY_TIMEOUT_SECONDS
+    backend_healthy = False
+    while True:
+        ok, _status = _service_health(project_dir, env_file, RECOVERY_SERVICE)
+        if ok:
+            backend_healthy = True
+            break
+        if time.time() >= deadline:
+            break
+        time.sleep(RECOVERY_VERIFY_INTERVAL_SECONDS)
+    return backend_healthy, health_snapshot(project_dir, env_file)
 
 
 def _save_state(state: dict[str, object]) -> None:
@@ -369,43 +450,117 @@ def _release_deploy_guard(descriptor: int) -> None:
 
 
 def maybe_recover(project_dir: Path, env_file: Path, snapshot: dict[str, object]) -> tuple[bool, str]:
+    """Bounded single-service recovery for an unhealthy backend.
+
+    Safety contract (2026-12-09 incident): the only mutating compose
+    operation this function ever issues is a single-service recreate of
+    ``waterfall-backend``. It never runs ``down``, never passes
+    ``--remove-orphans``, never touches another service, and never
+    recreates networks. Every attempt consumes budget and sets the
+    cooldown whether it succeeds or fails; after the attempt budget is
+    exhausted with the backend still down, recovery latches blocked and
+    leaves the stack as-is until a healthy observation clears it.
+    """
     now = time.time()
     state = _load_state()
-    recoveries = [float(x) for x in state.get("recoveries", []) if now - float(x) < 3600]
-    if bool(snapshot["healthy"]):
-        state.update(consecutive_failures=0, recoveries=recoveries)
+    attempts = _recovery_attempts(state, now)
+    if bool(snapshot.get("healthy")):
+        state.update(
+            consecutive_failures=0,
+            recoveries=attempts,
+            recovery_blocked=False,
+        )
         _save_state(state)
         return True, "healthy"
     failures = int(state.get("consecutive_failures", 0)) + 1
-    last = float(state.get("last_recovery_at", 0.0))
-    state.update(consecutive_failures=failures, recoveries=recoveries)
+    if _backend_status(snapshot) == "healthy":
+        # The failure is in another service. Recovery must not touch a
+        # healthy backend or any other service: leave the stack as-is and
+        # report so the operator (or alerting) handles it. The counter
+        # tracks consecutive *backend* failures only, so reset it here:
+        # otherwise non-backend failures would already meet the recovery
+        # threshold and the backend's first later failure would trigger
+        # an immediate recreate instead of waiting for repeated backend
+        # failures.
+        state.update(consecutive_failures=0, recoveries=attempts)
+        _save_state(state)
+        return False, "non_backend_unhealthy"
     if failures < FAILURES_BEFORE_RECOVERY:
+        state.update(consecutive_failures=failures, recoveries=attempts)
         _save_state(state)
         return False, f"failure_{failures}_of_{FAILURES_BEFORE_RECOVERY}"
+    if bool(state.get("recovery_blocked")):
+        state.update(consecutive_failures=failures, recoveries=attempts)
+        _save_state(state)
+        return False, "recovery_blocked_persistent_failure"
+    last = float(state.get("last_recovery_at", 0.0))
     if now - last < RECOVERY_COOLDOWN_SECONDS:
+        state.update(consecutive_failures=failures, recoveries=attempts)
         _save_state(state)
         return False, "cooldown"
-    if len(recoveries) >= MAX_RECOVERIES_PER_HOUR:
+    if len(attempts) >= MAX_RECOVERIES_PER_HOUR:
+        state.update(
+            consecutive_failures=failures,
+            recoveries=attempts,
+            recovery_blocked=True,
+        )
         _save_state(state)
-        return False, "recovery_budget_exhausted"
+        return False, "recovery_attempts_exhausted"
     deploy_guard = _try_acquire_deploy_guard()
     if deploy_guard is None:
+        state.update(consecutive_failures=failures, recoveries=attempts)
         _save_state(state)
         return False, "deployment_in_progress"
+    # Record the attempt BEFORE running the command so a crash mid-command
+    # still consumes budget and the next run honours the cooldown.
+    attempts.append(now)
+    state.update(
+        consecutive_failures=0,
+        recoveries=attempts,
+        last_recovery_at=now,
+    )
+    _save_state(state)
+    command = [
+        "up", "-d", "--no-deps", "--no-build", "--force-recreate",
+        RECOVERY_SERVICE,
+    ]
+    action: dict[str, object] = {
+        "at": now,
+        "target": RECOVERY_SERVICE,
+        "command": ["docker", "compose", *command],
+        "result": "not_run",
+        "backend_healthy_after": False,
+        "snapshot_healthy_after": False,
+    }
     try:
-        result = _compose(project_dir, env_file, "up", "-d", "--remove-orphans")
+        result = _compose(project_dir, env_file, *command)
         if result.returncode != 0:
+            action["result"] = "recovery_command_failed"
+            _record_recovery_action(state, action)
             _save_state(state)
+            snapshot["recovery_action"] = action
             return False, "recovery_command_failed"
-        recoveries.append(now)
-        state.update(consecutive_failures=0, recoveries=recoveries, last_recovery_at=now)
-        _save_state(state)
-        time.sleep(5)
-        recovered = health_snapshot(project_dir, env_file)
-        return (
-            bool(recovered["healthy"]),
-            "recovered" if recovered["healthy"] else "recovery_unhealthy",
+        backend_healthy, recovered = _verify_backend_recovered(
+            project_dir, env_file
         )
+        action["backend_healthy_after"] = backend_healthy
+        action["snapshot_healthy_after"] = bool(recovered.get("healthy"))
+        if backend_healthy and recovered.get("healthy"):
+            action["result"] = "recovered"
+            _record_recovery_action(state, action)
+            _save_state(state)
+            snapshot["recovery_action"] = action
+            return True, "recovered"
+        if not backend_healthy and len(attempts) >= MAX_RECOVERIES_PER_HOUR:
+            # Last allowed attempt and the backend is still down: latch
+            # the block so the timer stops escalating and the operator
+            # takes over. A later healthy observation clears it.
+            state.update(recovery_blocked=True)
+        action["result"] = "recovery_unhealthy"
+        _record_recovery_action(state, action)
+        _save_state(state)
+        snapshot["recovery_action"] = action
+        return False, "recovery_unhealthy"
     finally:
         _release_deploy_guard(deploy_guard)
 
