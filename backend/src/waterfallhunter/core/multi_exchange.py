@@ -30,7 +30,10 @@ def is_usdt_linear_perpetual(market: Dict[str, Any] | None) -> bool:
 #   NO public futures klines (verified 2026-12-09: ccxt fetch_ohlcv fails,
 #   raw kline endpoints return 403), so the LBank step falls through on
 #   any kline request and only serves tickers / order books. The chain
-#   probes per-venue availability instead of assuming it.
+#   probes per-venue availability instead of assuming it:
+#   get_confirmation_exchange probes 15m klines (1 candle) before
+#   returning a venue, so LBank is skipped as a confirmation exchange
+#   and the fall-through lands on a kline-capable venue.
 # - Perp USDT futures only, isolated margin only: the
 #   is_usdt_linear_perpetual gate admits active linear USDT-settled
 #   swaps and _map_symbol never lists a bare XXX/USDT spot candidate.
@@ -570,6 +573,36 @@ class MultiExchangeGateway:
                             max_deviation_pct,
                         ):
                             continue
+
+                    # Probe 15m klines before returning: a venue whose
+                    # kline fetch raises (LBank publishes no public
+                    # futures klines — CCXT fetch_ohlcv raises
+                    # BadSymbol on every swap symbol, verified
+                    # 2026-12-09) must never be the confirmation
+                    # exchange. Fall through to the next venue,
+                    # mirroring the primary path. One candle is enough:
+                    # the probe only proves the endpoint accepts the
+                    # symbol; the candle analyzer still requires 20
+                    # closed candles before it can confirm.
+                    try:
+                        rows = await exchange.fetch_ohlcv(
+                            mapped, timeframe="15m", limit=1
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "[CONFIRMATION SKIP] %s failed 15m kline probe for %s: %s",
+                            name,
+                            symbol,
+                            exc,
+                        )
+                        continue
+                    if not rows:
+                        logger.debug(
+                            "[CONFIRMATION SKIP] %s returned no 15m klines for %s",
+                            name,
+                            symbol,
+                        )
+                        continue
 
                     return (
                         exchange,
