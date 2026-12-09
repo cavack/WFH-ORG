@@ -8,8 +8,10 @@ the earlier venue cannot produce a complete packet):
 
 1. Binance Futures public API (``fapi.binance.com``) — primary. Full 5m
    coverage of every field the derivatives packet needs.
-2. OKX public API (``www.okx.com``) — OI, funding, rubik taker-volume 5m,
-   long/short ratio 5m, plus the only public REST liquidations of the three.
+2. OKX public API (``www.okx.com``) — per-contract OI history, taker volume
+   and top-trader long/short ratio (all 5m, all scoped to the one SWAP
+   instrument), funding history, plus the only public REST liquidations
+   of the three.
 3. Bybit public API (``api.bybit.com``) — OI 5min, funding history,
    account-ratio 5min. Bybit has NO public taker buy/sell volume endpoint,
    so a Bybit-only packet can never satisfy the taker-ratio field and is
@@ -21,10 +23,14 @@ venue builds its own complete packet from its own rows; the stored packet
 records which venue it came from in ``source_exchange`` (``direct:<venue>``).
 
 Rate limits: Binance allows 2,400 request-weight/min. Polling 4 endpoints x
-~53 symbols every 5 min is ~43 req/min, far inside the budget. OKX rubik
-ignores ``limit`` (returns ~20+ rows) so rows are sliced client-side by
-timestamp. Requests are read-only public GETs; no key, secret, or signup is
-involved anywhere in this module.
+~53 symbols every 5 min is ~43 req/min, far inside the budget. OKX
+per-contract rubik endpoints are limited per (IP, instrument): 5 requests
+per 2 seconds for taker volume and top-trader ratio, 10 per 2 seconds for
+OI history. Requests to one OKX endpoint are additionally paced >= 0.25s
+apart (see ``_pace_okx``) so a burst of concurrent symbol evaluations
+cannot trip a 429; the semaphore caps in-flight requests but does not pace
+them. Rows are sliced client-side by timestamp. Requests are read-only
+public GETs; no key, secret, or signup is involved anywhere in this module.
 """
 
 import asyncio
@@ -39,6 +45,23 @@ import httpx
 _HISTORY_ROWS = 13
 _FUNDING_HISTORY_LIMIT = 90
 
+# Minimum gap between two requests to the same OKX endpoint. OKX rubik
+# endpoints allow 5 requests per 2 seconds per bucket; 0.25s spacing keeps
+# every endpoint under 4 requests per second even in a full burst.
+_OKX_MIN_INTERVAL_SECONDS = 0.25
+
+# Binance lists some contracts with a notional multiplier prefix that OKX
+# does not use (Binance 1000PEPEUSDT vs OKX PEPE-USDT-SWAP). A generic
+# numeric strip would also mangle 1INCH, so the map is explicit.
+_OKX_BASE_ALIASES = {
+    "1000PEPE": "PEPE",
+    "1000SHIB": "SHIB",
+    "1000FLOKI": "FLOKI",
+    "10000BONK": "BONK",
+    "1MBABYDOGE": "BABYDOGE",
+    "1000SATS": "SATS",
+}
+
 
 class DirectDerivativesClient:
     """Fetch complete derivatives packets from public exchange REST APIs."""
@@ -51,6 +74,28 @@ class DirectDerivativesClient:
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._semaphore = asyncio.Semaphore(4)
+        self._okx_pacing: dict[str, float] = {}
+        self._okx_pacing_lock = asyncio.Lock()
+
+    async def _pace_okx(self, endpoint: str) -> None:
+        """Space requests to one OKX endpoint at least 0.25s apart.
+
+        The semaphore caps in-flight requests but does not pace them, so a
+        burst of concurrent symbol evaluations could otherwise trip an
+        endpoint's 5-requests-per-2-seconds bucket. The next slot is
+        reserved under the lock and the sleep happens outside it, so
+        different endpoints are paced independently.
+        """
+        async with self._okx_pacing_lock:
+            now = time.monotonic()
+            scheduled = max(
+                now,
+                self._okx_pacing.get(endpoint, 0.0) + _OKX_MIN_INTERVAL_SECONDS,
+            )
+            self._okx_pacing[endpoint] = scheduled
+            wait = scheduled - now
+        if wait > 0:
+            await asyncio.sleep(wait)
 
     # -- shared helpers -------------------------------------------------
 
@@ -69,6 +114,8 @@ class DirectDerivativesClient:
         params: dict[str, Any],
     ) -> Any | None:
         try:
+            if url.startswith(self.OKX_BASE_URL):
+                await self._pace_okx(httpx.URL(url).path)
             async with self._semaphore:
                 response = await client.get(url, params=params)
             if response.status_code != 200:
@@ -79,13 +126,14 @@ class DirectDerivativesClient:
 
     @staticmethod
     def _okx_parts(market_id: str) -> tuple[str, str] | None:
-        """Return (base coin, OKX SWAP instId) for a Binance-style USDT perp id."""
+        """Return (OKX base coin, OKX SWAP instId) for a Binance-style USDT perp id."""
         if not isinstance(market_id, str) or not market_id.endswith("USDT"):
             return None
         base = market_id[: -len("USDT")]
         if not base:
             return None
-        return base, f"{base}-USDT-SWAP"
+        okx_base = _OKX_BASE_ALIASES.get(base, base)
+        return okx_base, f"{okx_base}-USDT-SWAP"
 
     @staticmethod
     def _unified_symbol(market_id: str) -> str | None:
@@ -160,7 +208,7 @@ class DirectDerivativesClient:
                 return None
             rows.append(row)
         rows.sort(key=lambda row: float(row[0]))
-        # Rubik ignores `limit` and returns ~20+ rows; slice client-side.
+        # Per-contract endpoints honor `limit`; slice defensively anyway.
         return rows[-_HISTORY_ROWS:]
 
     async def _fetch_okx(
@@ -168,29 +216,33 @@ class DirectDerivativesClient:
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Return Binance-shaped rows built from OKX public endpoints.
 
-        Rubik endpoints take the BASE coin as ``ccy`` with no ``instId``
-        (``ccy=USDT&instId=...`` returns 51012 "Token does not exist").
+        Every rubik fetch is scoped to the one SWAP instrument (``instId``):
+        the ``ccy``-scoped rubik series aggregate expiry futures and
+        perpetuals for the whole currency and must not be stamped with a
+        single swap's market id. The long/short series is the genuine
+        top-trader endpoint (top 5% by open position value), not the
+        all-user account ratio.
         """
         parts = self._okx_parts(market_id)
         if parts is None:
             return None, f"okx cannot map non-USDT market id: {market_id}"
-        base_coin, inst_id = parts
+        _, inst_id = parts
         base = self.OKX_BASE_URL
-        oi_volume, taker_volume, ls_ratio, funding_history = await asyncio.gather(
+        oi_history, taker_volume, top_trader, funding_history = await asyncio.gather(
             self._get_json(
                 client,
-                f"{base}/api/v5/rubik/stat/contracts/open-interest-volume",
-                {"ccy": base_coin, "period": "5m", "limit": _HISTORY_ROWS},
+                f"{base}/api/v5/rubik/stat/contracts/open-interest-history",
+                {"instId": inst_id, "period": "5m", "limit": _HISTORY_ROWS},
             ),
             self._get_json(
                 client,
-                f"{base}/api/v5/rubik/stat/taker-volume",
-                {"ccy": base_coin, "instType": "CONTRACTS", "period": "5m"},
+                f"{base}/api/v5/rubik/stat/taker-volume-contract",
+                {"instId": inst_id, "period": "5m", "limit": _HISTORY_ROWS},
             ),
             self._get_json(
                 client,
-                f"{base}/api/v5/rubik/stat/contracts/long-short-account-ratio",
-                {"ccy": base_coin, "period": "5m", "limit": 1},
+                f"{base}/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader",
+                {"instId": inst_id, "period": "5m", "limit": 1},
             ),
             self._get_json(
                 client,
@@ -198,28 +250,33 @@ class DirectDerivativesClient:
                 {"instId": inst_id, "limit": _FUNDING_HISTORY_LIMIT},
             ),
         )
-        oi_rows = self._okx_rubik_rows(oi_volume)
+        oi_rows = self._okx_rubik_rows(oi_history)
         taker_rows_raw = self._okx_rubik_rows(taker_volume)
-        ls_rows_raw = self._okx_rubik_rows(ls_ratio)
+        ls_rows_raw = self._okx_rubik_rows(top_trader)
         if oi_rows is None or taker_rows_raw is None or ls_rows_raw is None:
             return None, "okx rubik response missing or malformed"
         if not self._okx_code_ok(funding_history) or not isinstance(
             funding_history.get("data"), list
         ):
             return None, "okx funding-rate-history response missing or malformed"
-        # Rubik OI history exposes OI in USD only; no per-row contract count
-        # exists, so the amount field carries the USD value. The analyzer
-        # uses the USD value for the packet and the amount only as a
-        # positivity check; raw rows stay in source_capture for provenance.
-        open_interest_rows = [
-            {
-                "symbol": market_id,
-                "timestamp": int(float(row[0])),
-                "sumOpenInterest": self._finite(row[1]),
-                "sumOpenInterestValue": self._finite(row[1]),
-            }
-            for row in oi_rows
-        ]
+        # Per-contract OI history rows are [ts, oi, oiCcy, oiUsd]: OI in
+        # contracts and in USD for the one SWAP. The analyzer uses the USD
+        # value for the packet and the contract count as a positivity check;
+        # raw rows stay in source_capture for provenance.
+        open_interest_rows = []
+        for row in oi_rows:
+            oi = self._finite(row[1]) if len(row) > 1 else None
+            oi_usd = self._finite(row[3]) if len(row) > 3 else None
+            if oi is None or oi_usd is None or oi <= 0 or oi_usd <= 0:
+                return None, "okx open-interest-history rows missing positive OI"
+            open_interest_rows.append(
+                {
+                    "symbol": market_id,
+                    "timestamp": int(float(row[0])),
+                    "sumOpenInterest": oi,
+                    "sumOpenInterestValue": oi_usd,
+                }
+            )
         taker_rows: list[dict[str, Any]] | None = []
         for row in taker_rows_raw:
             # Rubik taker-volume rows are [ts, sellVol, buyVol] — sell first.

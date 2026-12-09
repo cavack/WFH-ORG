@@ -656,12 +656,31 @@ class WebSocketManager:
                 current.append(event)
             elif self.liquidation_window_seconds <= age_seconds < self.liquidation_retention_seconds:
                 baseline.append(event)
+        baseline_total = sum(float(event["notional_usd"]) for event in baseline)
         if not current:
-            return None
+            # The stream is known (an entry exists) but the window is empty:
+            # report the quiet window instead of None so the cumulative
+            # count stays visible for the case it is meant to identify.
+            # "available" stays False, so the validator still treats the
+            # flow as absent and the OKX REST fallback still runs.
+            return {
+                "available": False,
+                "source_exchange": ex_name,
+                "mapped_symbol": symbol,
+                "observed_at": observed_now,
+                "long_liquidation_notional_1m": 0.0,
+                "short_liquidation_notional_1m": 0.0,
+                "liquidation_velocity_usd_per_min": 0.0,
+                "burst_ratio": 1.0,
+                "sample_count_1m": 0,
+                "baseline_notional_1m": round(baseline_total, 6),
+                "events_observed_total": self.liquidation_events_observed.get(
+                    f"{ex_name}:{symbol}", 0
+                ),
+            }
         long_notional = sum(float(event["notional_usd"]) for event in current if event["side"] == "sell")
         short_notional = sum(float(event["notional_usd"]) for event in current if event["side"] == "buy")
         current_total = long_notional + short_notional
-        baseline_total = sum(float(event["notional_usd"]) for event in baseline)
         burst_ratio = current_total / baseline_total if baseline_total > 0 else 1.0
         latest_timestamp = max(int(event["timestamp"]) for event in current)
         return {
@@ -1931,6 +1950,11 @@ class WebSocketManager:
             ),
             "liquidation_events_observed": sum(
                 self.liquidation_events_observed.values()
+            ),
+            # Per-stream cumulative counts: the summed total above cannot
+            # identify a stalled stream; this dict can.
+            "liquidation_events_observed_by_stream": dict(
+                self.liquidation_events_observed
             ),
             "shared_evidence_tasks": len(shared_evidence_task_ids),
             "shared_evidence_subscribers": sum(
