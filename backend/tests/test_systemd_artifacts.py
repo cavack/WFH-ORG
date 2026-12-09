@@ -51,18 +51,33 @@ def test_nginx_template_proxies_only_loopback_services() -> None:
 
 def test_nginx_template_protects_every_https_location_with_basic_auth() -> None:
     text = (ROOT / "deploy/nginx/waterfallhunter.conf").read_text(encoding="utf-8")
-    # Four HTTPS servers (dashboard/API, Grafana, Prometheus, Alertmanager).
+    # Four HTTPS servers (dashboard/API, Grafana, Prometheus, Alertmanager),
+    # every listener bound to the public IP explicitly: Docker publishes the
+    # services on 127.0.0.1:3001/:9090/:9093, so a wildcard nginx listener
+    # on those ports would fail to bind (EADDRINUSE) and break the deploy.
     for port in ("443", "3001", "9090", "9093"):
-        assert f"listen {port} ssl;" in text
+        assert f"listen 103.75.197.116:{port} ssl;" in text
+    listen_lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip().startswith("listen ")
+    ]
+    assert len(listen_lines) == 5
+    assert all("103.75.197.116:" in line for line in listen_lines)
     assert text.count("ssl_certificate /etc/nginx/ssl/waterfall.crt;") == 4
     assert text.count("ssl_certificate_key /etc/nginx/ssl/waterfall.key;") == 4
     # Every HTTPS location carries basic auth (5 locations total).
     assert text.count('auth_basic "WaterfallHunter";') == 5
     assert text.count("auth_basic_user_file /etc/nginx/.htpasswd-waterfall;") == 5
-    # Plain HTTP redirects to HTTPS (same port for the service ports).
-    assert "listen 80;" in text
+    # Plain HTTP exists only on :80 (redirect to :443). HTTP and HTTPS
+    # cannot share a port in nginx (TLS is per listening socket), so there
+    # must be no plaintext listener on 3001/9090/9093.
+    assert "listen 103.75.197.116:80;" in text
     assert "return 301 https://$host$request_uri;" in text
-    assert "return 301 https://$host:$server_port$request_uri;" in text
+    assert "listen 3001;" not in text
+    assert "listen 9090;" not in text
+    assert "listen 9093;" not in text
+    assert "$server_port$request_uri" not in text
     # Reachable by server IP; the lost domain stays only as a fallback name.
     assert "server_name waterfall.booksreadlive.online 103.75.197.116;" in text
     assert "default_server" not in text
