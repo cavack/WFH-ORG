@@ -107,6 +107,7 @@ from waterfallhunter.core.loss_caps import (
     sized_ledger_from_settled,
 )
 from waterfallhunter.core.symbol_cooldown import (
+    DEFAULT_COOLDOWN_SECONDS as SYMBOL_COOLDOWN_SECONDS,
     suppression_for as symbol_cooldown_suppression_for,
 )
 from waterfallhunter.core.symbol_cooldown import (
@@ -1376,7 +1377,13 @@ def _entry_outcome_research_provenance(
 
 
 def _decision_outcome_classification(status: str) -> str:
-    if status == "STOP_FIRST":
+    # F4b (2026-12-09): a LIQUIDATION is a loss, not an unavailable
+    # outcome. The evaluator writes LIQUIDATION when the exit-aware
+    # adverse move crossed the liquidation threshold; classifying it
+    # UNAVAILABLE here dropped the observed loss from the measured
+    # results (gross_r unset, scientific tier UNAVAILABLE). It is a
+    # stop-loss event, so it classifies STOP at -1.0R.
+    if status in {"STOP_FIRST", "LIQUIDATION"}:
         return "STOP"
     if status in {"NO_LEVEL_HIT_24H", "TIME_STOP"}:
         return "TIMEOUT"
@@ -1412,14 +1419,24 @@ def _symbol_cooldown_suppression(symbol: str, now: int) -> dict | None:
     """Active per-symbol cool-down suppression for `symbol`, or None.
 
     Reads recent outcomes from the outcome store (bounded to the current
-    UTC day) and applies the shared cool-down policy from
-    core/symbol_cooldown.py. A store read failure logs and proceeds
-    unsuppressed: suppression is observational safety, and a store hiccup
-    must not crash the evaluation cycle.
+    UTC day, extended back by the liquidation cool-down lookback) and
+    applies the shared cool-down policy from
+    core/symbol_cooldown.py. The lookback matters: a liquidation
+    resolved at 23:00 UTC is still inside its four-hour cool-down at
+    01:00 UTC the next day, but a midnight-bounded query excludes it
+    and the cool-down would silently lapse (Codex review on PR #58).
+    The per-day loss rule still filters by signal day internally, so
+    the wider window cannot resurrect a previous day's loss budget.
+    A store read failure logs and proceeds unsuppressed: suppression
+    is observational safety, and a store hiccup must not crash the
+    evaluation cycle.
     """
     try:
         outcomes = signal_outcome_store.recent_outcomes(
-            since=symbol_cooldown_day_start(now),
+            since=min(
+                symbol_cooldown_day_start(now),
+                now - SYMBOL_COOLDOWN_SECONDS,
+            ),
         )
     except Exception as exc:
         logger.warning(

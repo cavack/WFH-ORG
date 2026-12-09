@@ -20,13 +20,15 @@ SYMBOL = "WAL/USDT:USDT"
 NOW = 1_791_979_200
 
 
-def _outcome(status: str, *, triggered_at: int, resolved_at: int, symbol: str = SYMBOL) -> dict:
-    return {
+def _outcome(status: str, *, triggered_at: int, resolved_at: int, symbol: str = SYMBOL, **extra) -> dict:
+    row = {
         "symbol": symbol,
         "outcome_status": status,
         "signal_triggered_at": triggered_at,
         "resolved_at": resolved_at,
     }
+    row.update(extra)
+    return row
 
 
 def test_per_day_loss_limit_suppresses_until_utc_midnight() -> None:
@@ -126,6 +128,31 @@ def test_liquidation_cooldown_wins_over_per_day_limit() -> None:
     assert suppression["reason"] == "LIQUIDATION_COOLDOWN"
 
 
+def test_future_resolved_stop_does_not_suppress() -> None:
+    # Codex review on PR #58: the replay appends a completed
+    # position's outcome to history before its resolved_at, so an
+    # overlapping position opened earlier would be suppressed by a
+    # loss that had not happened yet. Outcomes resolved after the
+    # candidate time are not visible to the cool-down.
+    suppression = suppression_for(
+        SYMBOL,
+        NOW,
+        [_outcome("STOP_FIRST", triggered_at=NOW - 3_600, resolved_at=NOW + 3_600)],
+    )
+
+    assert suppression is None
+
+
+def test_future_resolved_liquidation_does_not_suppress() -> None:
+    suppression = suppression_for(
+        SYMBOL,
+        NOW,
+        [_outcome("LIQUIDATION", triggered_at=NOW - 3_600, resolved_at=NOW + 3_600)],
+    )
+
+    assert suppression is None
+
+
 def test_wal_october_14_revenge_sequence_would_be_blocked() -> None:
     # Liquidated 19:31, re-opened 19:34, liquidated 20:40, re-opened,
     # liquidated 23:01 (UTC times on 2026-10-14). After the first
@@ -139,3 +166,91 @@ def test_wal_october_14_revenge_sequence_would_be_blocked() -> None:
         first_liquidation + 3 * 3_600 + 30 * 60,  # 23:01
     ):
         assert suppression_for(SYMBOL, reentry, outcomes) is not None
+
+
+def test_losing_time_stop_consumes_the_day_loss_budget() -> None:
+    # Codex review on PR #58: a TIME_STOP that exits above entry is a
+    # loss (the scan exits at the last bar's close), so it consumes the
+    # per-day loss budget. The replay history carries its pnl.
+    suppression = suppression_for(
+        SYMBOL,
+        NOW,
+        [
+            _outcome(
+                "TIME_STOP",
+                triggered_at=NOW - 3_600,
+                resolved_at=NOW - 3_500,
+                pnl=-1.25,
+            )
+        ],
+    )
+
+    assert suppression is not None
+    assert suppression["reason"] == "PER_DAY_LOSS_LIMIT"
+    assert suppression["trigger_outcome_status"] == "TIME_STOP"
+
+
+def test_losing_tp1_only_time_stop_consumes_the_day_loss_budget() -> None:
+    suppression = suppression_for(
+        SYMBOL,
+        NOW,
+        [
+            _outcome(
+                "TP1_ONLY_TIME_STOP",
+                triggered_at=NOW - 3_600,
+                resolved_at=NOW - 3_500,
+                pnl=-0.40,
+            )
+        ],
+    )
+
+    assert suppression is not None
+    assert suppression["reason"] == "PER_DAY_LOSS_LIMIT"
+
+
+def test_winning_time_stop_does_not_consume_the_day_loss_budget() -> None:
+    suppression = suppression_for(
+        SYMBOL,
+        NOW,
+        [
+            _outcome(
+                "TIME_STOP",
+                triggered_at=NOW - 3_600,
+                resolved_at=NOW - 3_500,
+                pnl=+0.75,
+            )
+        ],
+    )
+
+    assert suppression is None
+
+
+def test_time_stop_without_a_return_does_not_consume_the_day_loss_budget() -> None:
+    # Rows predating the return field keep the old behaviour: an
+    # unprovable time stop is not counted as a loss.
+    suppression = suppression_for(
+        SYMBOL,
+        NOW,
+        [_outcome("TIME_STOP", triggered_at=NOW - 3_600, resolved_at=NOW - 3_500)],
+    )
+
+    assert suppression is None
+
+
+def test_losing_time_stop_counts_by_realized_return_pct() -> None:
+    # The live store carries realized_return_pct (percent), not pnl.
+    suppression = suppression_for(
+        SYMBOL,
+        NOW,
+        [
+            _outcome(
+                "TIME_STOP",
+                triggered_at=NOW - 3_600,
+                resolved_at=NOW - 3_500,
+                realized_return_pct=-0.5,
+            )
+        ],
+    )
+
+    assert suppression is not None
+    assert suppression["reason"] == "PER_DAY_LOSS_LIMIT"

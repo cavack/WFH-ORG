@@ -2,7 +2,7 @@
 
 Has's rule (2026-12-09): capital $150; each entry's notional is 25%
 of CURRENT equity, compounding. The executed-size replay stays the
-validation (it must reproduce +45.41 / +33.27 / +94.32 gross); the
+validation (it must reproduce +45.41 / +33.27 / +56.14 gross); the
 sized variant asks what the same rules earn on Has's account size.
 
 Acceptance numbers below are the full-capture totals (the fixture
@@ -52,12 +52,12 @@ EXPECTED_SIZED = {
         "suppressed": 0, "equity_end": 163.74, "max_drawdown_usdt": 10.08,
     },
     "all_rules_2pct": {
-        "gross": 30.60, "net": 25.51, "stopped": 8, "time_stopped": 26,
-        "suppressed": 25, "equity_end": 175.51, "max_drawdown_usdt": 3.10,
+        "gross": 18.83, "net": 13.44, "stopped": 17, "time_stopped": 27,
+        "suppressed": 15, "equity_end": 163.44, "max_drawdown_usdt": 6.51,
     },
     "all_rules_3pct": {
-        "gross": 29.15, "net": 23.78, "stopped": 3, "time_stopped": 31,
-        "suppressed": 18, "equity_end": 173.78, "max_drawdown_usdt": 2.53,
+        "gross": 22.51, "net": 17.10, "stopped": 5, "time_stopped": 32,
+        "suppressed": 15, "equity_end": 167.10, "max_drawdown_usdt": 5.74,
     },
 }
 
@@ -93,13 +93,19 @@ def test_sized_first_entry_deploys_25pct_of_150(positions_and_klines):
 
 @pytest.mark.parametrize("day_cap", [2.0, 5.0, 10.0])
 @pytest.mark.parametrize("coin_cap", [1.0, 2.0])
-def test_caps_add_nothing_to_all_rules_2pct(
+def test_caps_on_corrected_all_rules_2pct(
     positions_and_klines, day_cap, coin_cap
 ):
-    # Null result, recorded as such: the stop + cool-down + time stop
-    # already keep the worst all-rules day at -$0.93 and the worst
-    # coin-day at -$1.33, below even the tightest caps ($3.00 / $1.50
-    # at $150). No cap ever fires.
+    # After the Codex round-2 cap-ledger fix (PR #58, Bht1m): the
+    # loss-cap ledger only counts outcomes resolved by the candidate's
+    # open time. On all-rules 2% the caps now never fire in any cell —
+    # the tightest coin cap (1.0% = $1.50 per coin-day) fires 0 times,
+    # and the day cap never fires either. The 3 firings the grid showed
+    # before were lookahead: they were triggered by losses that had not
+    # resolved yet when the suppressed positions opened. The caps add
+    # nothing on this variant now (every cell equals the uncapped base
+    # +18.83 / +13.44); they still bind on the no-rules baseline, where
+    # the losses are large enough to be realized same-day.
     positions, klines = positions_and_klines
     capped = replay_sized_variant(
         positions, klines,
@@ -108,9 +114,10 @@ def test_caps_add_nothing_to_all_rules_2pct(
         day_loss_cap_pct=day_cap, coin_day_loss_cap_pct=coin_cap,
     )
     assert capped["caps_suppressed"] == 0
-    assert capped["total_pnl"] == pytest.approx(30.60, abs=0.01)
-    assert capped["net_pnl"] == pytest.approx(25.51, abs=0.01)
-    assert capped["equity_end"] == pytest.approx(175.51, abs=0.01)
+    assert capped["caps_suppressed_by_reason"] == {}
+    assert capped["total_pnl"] == pytest.approx(18.83, abs=0.01)
+    assert capped["net_pnl"] == pytest.approx(13.44, abs=0.01)
+    assert capped["equity_end"] == pytest.approx(163.44, abs=0.01)
 
 
 def test_caps_turn_sized_baseline_profitable(positions_and_klines):
@@ -120,18 +127,35 @@ def test_caps_turn_sized_baseline_profitable(positions_and_klines):
         stop_pct=None, leverage=None, cooldown=False, time_stop=False,
         loss_caps=True, day_loss_cap_pct=5.0, coin_day_loss_cap_pct=2.0,
     )
-    assert capped["caps_suppressed"] == 15
-    assert capped["caps_suppressed_by_reason"] == {"COIN_DAY_LOSS_CAP": 15}
-    assert capped["total_pnl"] == pytest.approx(14.71, abs=0.01)
-    assert capped["net_pnl"] == pytest.approx(9.33, abs=0.01)
-    assert capped["equity_end"] == pytest.approx(159.33, abs=0.01)
+    # Baseline (no stop, no leverage, no cool-down): the caps still
+    # turn a losing baseline around, but less than the leaky ledger
+    # claimed. With the ledger restricted to losses resolved by open
+    # time, 9 suppressions (2 DAY_LOSS_CAP, 7 COIN_DAY_LOSS_CAP) lift
+    # the baseline from -19.56 net to -3.27 — the old 15 suppressions
+    # (+9.33 net) included 8 suppressions triggered by losses that had
+    # not resolved yet when the suppressed positions opened.
+    assert capped["caps_suppressed"] == 9
+    assert capped["caps_suppressed_by_reason"] == {
+        "DAY_LOSS_CAP": 2,
+        "COIN_DAY_LOSS_CAP": 7,
+    }
+    assert capped["total_pnl"] == pytest.approx(2.34, abs=0.01)
+    assert capped["net_pnl"] == pytest.approx(-3.27, abs=0.01)
+    assert capped["equity_end"] == pytest.approx(146.73, abs=0.01)
 
 
 def test_coin_cap_does_the_work_on_baseline(positions_and_klines):
-    # Attribution: the per-day cap alone recovers less than the
-    # per-coin cap alone - losses concentrate in one coin per day
-    # (WAL on Oct 14, KAS/4USDT on Sep 18), so the coin cap binds
-    # first and the day cap rarely fires.
+    # Attribution (revised after the Codex round-2 cap-ledger fix,
+    # PR #58, Bht1m): on the no-rules baseline the per-day cap now
+    # recovers MORE than the per-coin cap — day-only lifts the baseline
+    # from -19.56 net to -4.68 (7 DAY_LOSS_CAP firings), coin-only to
+    # -8.24 (7 COIN_DAY_LOSS_CAP firings). The old reading (coin cap
+    # does nearly all the work, +9.33 vs +1.25) was lookahead: the
+    # coin cap's extra firings were triggered by same-coin losses that
+    # had not resolved yet when the suppressed positions opened.
+    # Losses concentrate in one coin per day (WAL on Oct 14, KAS/4USDT
+    # on Sep 18), but the coin losses resolve late — mostly after the
+    # re-entries they would have blocked.
     positions, klines = positions_and_klines
     day_only = replay_sized_variant(
         positions, klines,
@@ -143,10 +167,10 @@ def test_coin_cap_does_the_work_on_baseline(positions_and_klines):
         stop_pct=None, leverage=None, cooldown=False, time_stop=False,
         loss_caps=True, day_loss_cap_pct=100.0, coin_day_loss_cap_pct=2.0,
     )
-    assert day_only["net_pnl"] == pytest.approx(1.25, abs=0.01)
-    assert day_only["caps_suppressed_by_reason"] == {"DAY_LOSS_CAP": 9}
-    assert coin_only["net_pnl"] == pytest.approx(9.33, abs=0.01)
-    assert coin_only["caps_suppressed_by_reason"] == {"COIN_DAY_LOSS_CAP": 15}
+    assert day_only["net_pnl"] == pytest.approx(-4.68, abs=0.01)
+    assert day_only["caps_suppressed_by_reason"] == {"DAY_LOSS_CAP": 7}
+    assert coin_only["net_pnl"] == pytest.approx(-8.24, abs=0.01)
+    assert coin_only["caps_suppressed_by_reason"] == {"COIN_DAY_LOSS_CAP": 7}
 
 
 def test_caps_add_to_stop_2pct_alone(positions_and_klines):

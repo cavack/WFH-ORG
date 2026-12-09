@@ -289,6 +289,11 @@ def replay_position(
         end_ms=end_ms,
         time_stop_ms=time_stop_ms,
         stop_trigger=stop_trigger,
+        # Full-bar coverage (Codex review on PR #58, P1): the time stop
+        # (open + 2h, second-precision open) falls inside a 5-minute
+        # bar, and the straddling bar's post-cutoff values must not
+        # create a stop/liquidation or set the time-stop exit price.
+        bar_ms=BAR_MS,
     )
     event = scan["event"]
     # Friction-adjusted entry: the fill is worse by the spread.
@@ -351,7 +356,11 @@ def replay_position(
         adverse_end_ms = time_stop_ms
     else:
         adverse_end_ms = end_ms
-    window_bars = [bar for bar in bars if start_ms <= bar[0] < adverse_end_ms]
+    window_bars = [
+        bar
+        for bar in bars
+        if start_ms <= bar[0] and bar[0] + BAR_MS <= adverse_end_ms
+    ]
     max_high = max((bar[1] for bar in window_bars), default=entry)
     max_adverse_pct = (max_high - entry) / entry * 100.0
     liquidated = bool(
@@ -523,7 +532,11 @@ def replay_variant(
             }
         )
         # Outcomes feed the cool-down: a stopped position is a STOP_FIRST
-        # loss for its symbol-day; a price liquidation is a LIQUIDATION.
+        # loss for its symbol-day; a price liquidation is a LIQUIDATION;
+        # a LOSING time stop also consumes the per-day loss budget
+        # (Codex review on PR #58) — the scan exits at the last bar's
+        # close, which can be above entry. The row carries its pnl so
+        # the cool-down can tell a losing time stop from a winning one.
         if result["event"] == "STOP_FIRST":
             history.append(
                 {
@@ -540,6 +553,18 @@ def replay_variant(
                     "outcome_status": "LIQUIDATION",
                     "signal_triggered_at": position["open_time"],
                     "resolved_at": result["exit_time"],
+                }
+            )
+        elif result["event"] in {"TIME_STOP", "TP1_ONLY_TIME_STOP"} and isinstance(
+            result["pnl"], (int, float)
+        ) and not isinstance(result["pnl"], bool) and result["pnl"] < 0:
+            history.append(
+                {
+                    "symbol": position["symbol"],
+                    "outcome_status": result["event"],
+                    "signal_triggered_at": position["open_time"],
+                    "resolved_at": result["exit_time"],
+                    "pnl": result["pnl"],
                 }
             )
     return {
@@ -659,10 +684,22 @@ def replay_sized_variant(
                 )
                 continue
         if loss_caps:
+            # Cap-check ledger (Codex review on PR #58, Bht1m): only
+            # outcomes resolved by this position's open time may
+            # suppress it. The ledger is appended in open order, so an
+            # overlapping earlier position can already sit in it with
+            # a resolved_at after open_time; counting that future loss
+            # toward today's cap is lookahead. Same filter as the
+            # equity_at_open walk above.
+            ledger_visible = [
+                entry
+                for entry in ledger
+                if int(entry["resolved_at"]) <= open_time
+            ]
             cap_suppression = loss_caps_suppression_for(
                 position["symbol"],
                 open_time,
-                ledger,
+                ledger_visible,
                 day_loss_cap_pct=day_loss_cap_pct,
                 coin_day_loss_cap_pct=coin_day_loss_cap_pct,
                 equity_usdt=equity_at_open,
@@ -819,6 +856,22 @@ def replay_sized_variant(
                     "outcome_status": "LIQUIDATION",
                     "signal_triggered_at": open_time,
                     "resolved_at": result["exit_time"],
+                }
+            )
+        elif result["event"] in {"TIME_STOP", "TP1_ONLY_TIME_STOP"} and isinstance(
+            result["pnl"], (int, float)
+        ) and not isinstance(result["pnl"], bool) and result["pnl"] < 0:
+            # A losing time stop consumes the per-day loss budget
+            # (Codex review on PR #58); the row carries its pnl so
+            # the cool-down can tell a losing time stop from a
+            # winning one.
+            history.append(
+                {
+                    "symbol": position["symbol"],
+                    "outcome_status": result["event"],
+                    "signal_triggered_at": open_time,
+                    "resolved_at": result["exit_time"],
+                    "pnl": result["pnl"],
                 }
             )
     equity_end = float(initial_equity) + sum(
