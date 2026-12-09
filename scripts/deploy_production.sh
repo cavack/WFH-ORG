@@ -364,8 +364,17 @@ activate_systemd_units() {
   systemctl is-active --quiet waterfallhunter-healthcheck.timer
 }
 
-install_nginx_tls_and_auth() {
-  # Self-signed certificate for the IP edge (no domain exists for
+assert_nginx_edge_prerequisites() {
+  # Fail fast, before any mutation (migration, Compose replacement): the
+  # nginx install at the end of the deploy needs the host htpasswd line,
+  # provisioned on the host at /etc/waterfallhunter/.htpasswd-line. The
+  # install step itself also fails closed on it; this early check keeps a
+  # missing file from rolling back an otherwise-completed deployment.
+  [[ -s /etc/waterfallhunter/.htpasswd-line ]] \
+    || fail "nginx basic-auth line file is missing or empty: /etc/waterfallhunter/.htpasswd-line"
+}
+
+install_nginx_tls_and_auth() {  # Self-signed certificate for the IP edge (no domain exists for
   # Let's Encrypt). Generated once; reused on later deploys.
   local cert="/etc/nginx/ssl/waterfall.crt"
   local key="/etc/nginx/ssl/waterfall.key"
@@ -891,6 +900,12 @@ git status --porcelain=v2
 }
 export WFH_ENV_FILE="$ENV_FILE"
 export COMPOSE_PROJECT_NAME="waterfallhunter"
+# The base Compose file defaults the observability URLs to the local
+# endpoints (http://127.0.0.1:<port>/); Production overrides them here so
+# Grafana/Prometheus/Alertmanager generate links for the public edge.
+export WFH_GRAFANA_ROOT_URL="https://103.75.197.116:3001/"
+export WFH_PROMETHEUS_EXTERNAL_URL="https://103.75.197.116:9090/"
+export WFH_ALERTMANAGER_EXTERNAL_URL="https://103.75.197.116:9093/"
 install -d -m 0750 "$STATE_DIR" "$BACKUP_DIR"
 exec 9>"$LOCK_FILE"
 flock -n 9 || fail "another WaterfallHunter deployment is already running"
@@ -905,6 +920,8 @@ if ! assert_clean_deploy_worktree; then
   log "ERROR: deployment worktree contains tracked or untracked source changes"
   exit 1
 fi
+
+assert_nginx_edge_prerequisites
 
 if previous_deployment_exists; then
   PREVIOUS_SHA="$(resolve_previous_revision)" || fail "unable to resolve the certified previous Production revision"
