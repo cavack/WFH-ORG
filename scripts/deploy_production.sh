@@ -486,6 +486,17 @@ build_revision() {
       waterfall-backend frontend watchdog
 }
 
+previous_deployment_exists() {
+  local container certificate
+  for container in waterfall-backend waterfall-frontend waterfall-watchdog; do
+    if docker inspect "$container" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  certificate="${STATE_DIR}/last-successful-deploy.txt"
+  [[ -f "$certificate" ]]
+}
+
 resolve_previous_revision() {
   local candidate certificate
   candidate="$(docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' waterfall-backend 2>/dev/null || true)"
@@ -833,8 +844,13 @@ if ! assert_clean_deploy_worktree; then
   exit 1
 fi
 
-PREVIOUS_SHA="$(resolve_previous_revision)" || fail "unable to resolve the certified previous Production revision"
-pin_previous_running_images
+if previous_deployment_exists; then
+  PREVIOUS_SHA="$(resolve_previous_revision)" || fail "unable to resolve the certified previous Production revision"
+  pin_previous_running_images
+else
+  PREVIOUS_SHA=""
+  log "first Production deployment: no previous deployment; rollback pinning skipped"
+fi
 assert_signal_only_runtime_boundary
 
 git checkout --detach "$WFH_DEPLOY_SHA"
