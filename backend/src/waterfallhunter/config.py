@@ -43,6 +43,14 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-flash-lite-latest"
 
+    # Optional local Ollama advisory. "auto" (default) prefers Gemini when a
+    # key is set and falls back to the local Ollama model otherwise; "ollama"
+    # forces the local model and "gemini" forces Gemini. The advisory is
+    # observational only and never changes a decision.
+    ai_provider: str = "auto"
+    ollama_base_url: str = "http://ollama:11434"
+    ollama_model: str = "qwen2.5:0.5b"
+
     # Optional secondary provider for exact exchange/pair futures derivatives.
     coinglass_api_key: str | None = None
     coinglass_base_url: str = "https://open-api-v4.coinglass.com"

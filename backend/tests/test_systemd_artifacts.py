@@ -36,24 +36,28 @@ def test_healthcheck_timer_is_bounded_and_persistent() -> None:
     assert "Restart=always" not in service
 
 
-def test_nginx_template_proxies_only_loopback_services() -> None:
+def test_nginx_template_proxies_loopback_services_except_prometheus_static_ip() -> None:
     text = (ROOT / "deploy/nginx/waterfallhunter.conf").read_text(encoding="utf-8")
-    # Every proxied service is loopback-only; nginx is the only entry point.
+    # Every proxied service is loopback-only, except Prometheus: Docker never
+    # creates its loopback host port mapping on wfh-prod, so nginx reaches it
+    # by its static application-network IP (172.20.0.10). nginx is still the
+    # only entry point.
     assert "proxy_pass http://127.0.0.1:3000;" in text
     assert "proxy_pass http://127.0.0.1:8000;" in text
     assert "proxy_pass http://127.0.0.1:3001;" in text
-    assert "proxy_pass http://127.0.0.1:9090;" in text
+    assert "proxy_pass http://172.20.0.10:9090;" in text
     assert "proxy_pass http://127.0.0.1:9093;" in text
     assert "0.0.0.0" not in text
     assert "proxy_pass http://" in text
-    assert text.count("proxy_pass http://127.0.0.1:") == 5
+    assert text.count("proxy_pass http://127.0.0.1:") == 4
 
 
 def test_nginx_template_protects_every_https_location_with_basic_auth() -> None:
     text = (ROOT / "deploy/nginx/waterfallhunter.conf").read_text(encoding="utf-8")
     # Four HTTPS servers (dashboard/API, Grafana, Prometheus, Alertmanager),
     # every listener bound to the public IP explicitly: Docker publishes the
-    # services on 127.0.0.1:3001/:9090/:9093, so a wildcard nginx listener
+    # services on 127.0.0.1:3001/:9093 (Prometheus is reached by its static
+    # application-network IP instead), so a wildcard nginx listener
     # on those ports would fail to bind (EADDRINUSE) and break the deploy.
     for port in ("443", "3001", "9090", "9093"):
         assert f"listen 103.75.197.116:{port} ssl;" in text

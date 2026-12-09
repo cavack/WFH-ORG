@@ -147,6 +147,9 @@ services:
     image: prom/prometheus@sha256:508729e0e2d18e11fd742a5a5ca70e557b940a93948c3c95fd0123a6fd538b69
     container_name: waterfall-prometheus
     restart: unless-stopped
+    # The loopback port mapping is kept to document intent, but Docker does
+    # not create the host port mapping for this service on wfh-prod, so
+    # nginx reaches Prometheus by its static application-network IP below.
     ports:
       - "127.0.0.1:9090:9090"
     command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--web.external-url=${WFH_PROMETHEUS_EXTERNAL_URL:-http://127.0.0.1:9090/}"]
@@ -175,7 +178,11 @@ services:
       retries: 3
       start_period: 15s
     networks:
-      - application
+      application:
+        # Default static IP; override with WFH_PROMETHEUS_IP together with
+        # WFH_APP_SUBNET below. nginx proxies to this IP (see
+        # deploy/nginx/waterfallhunter.conf), so the two must match.
+        ipv4_address: ${WFH_PROMETHEUS_IP:-172.20.0.10}
     logging:
       driver: "json-file"
       options:
@@ -275,11 +282,55 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Local advisory model for the AI advisory fallback. It is a plain
+  # third-party server (no read_only/user/cap_drop hardening: the image
+  # manages its own data directory and ships no shell tools). The model
+  # (qwen2.5:0.5b) already lives in the host-owned ollama_data volume, so
+  # this service reuses it instead of re-downloading. No startup pull: a
+  # pull at boot would delay the whole stack for a model that is present.
+  ollama:
+    image: ollama/ollama@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        limits:
+          memory: 800M
+    # The image ships no curl/wget/python, so the healthcheck uses the
+    # ollama binary itself: `ollama list` exits 0 only when the server
+    # answers and reports its models.
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      - egress
+      - application
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   waterfall_data:
   prometheus_data:
   grafana_data:
   alertmanager_data:
+  # Host-owned volume created by the manual Ollama container. It must stay
+  # external so a compose-managed recreate keeps the pulled model instead
+  # of creating a fresh project-scoped volume and re-downloading it.
+  # Provisioned before `docker compose up` by the README quick start and
+  # by scripts/deploy_production.sh (`docker volume create` is idempotent):
+  # Compose never creates an external volume, so a clean host fails without it.
+  ollama_data:
+    external: true
 
 networks:
   edge:
@@ -287,6 +338,15 @@ networks:
   application:
     driver: bridge
     internal: true
+    # Defaulted (not pinned) so the Prometheus static IP stays valid across
+    # network recreates. Docker auto-assigned this subnet before and it
+    # changed (172.18.0.0/16 -> 172.20.0.0/16) on the 2026-12-09 redeploy.
+    # Override with WFH_APP_SUBNET on a host where another Docker network
+    # already uses 172.20.0.0/16; the new subnet must still contain
+    # WFH_PROMETHEUS_IP (default 172.20.0.10).
+    ipam:
+      config:
+        - subnet: ${WFH_APP_SUBNET:-172.20.0.0/16}
   egress:
     driver: bridge
   alerting:
