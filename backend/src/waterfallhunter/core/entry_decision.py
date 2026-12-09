@@ -43,6 +43,13 @@ class EntryDecisionPolicy:
     # core.position_calculator, not copies (audit 2026-12-09).
     maximum_stop_distance_pct: float = MAX_STOP_DISTANCE_PCT
     preferred_stop_distance_pct: float = PREFERRED_STOP_DISTANCE_PCT
+    # Strict Score V2 AND gate (Phase 5): when enabled, ENTRY READY also
+    # requires Strict Score V2 to "show" the symbol. Default OFF.
+    score_v2_gate_enabled: bool = False
+    # Triggered level of Strict Score V2. Mirrors
+    # MultiExchangeValidator.triggered_threshold (85); ARMED (60) alone
+    # does not count as "showing".
+    score_v2_triggered_threshold: float = 85.0
 
 
 def _record(value: Any) -> dict[str, Any]:
@@ -391,6 +398,37 @@ def _trade_plan(metrics: dict[str, Any]) -> dict[str, Any] | None:
     if isinstance(expires_at, int) and not isinstance(expires_at, bool) and expires_at >= 0:
         plan["expires_at"] = expires_at
     return plan
+
+
+def _score_v2_showing(metrics: dict[str, Any], policy: EntryDecisionPolicy) -> tuple[bool, dict[str, Any]]:
+    """Return whether Strict Score V2 "shows" the symbol, plus the evidence.
+
+    "Showing" is defined exactly as:
+    - the validator's strict evaluation is valid: metrics["trade_eligible"]
+      is True (all seven ScoreV2 gates pass AND the channel stage chain
+      holds — see multi_exchange_validator._merge_score_v2), AND
+    - the strict score is a finite number at or above the triggered
+      threshold (default 85.0, mirroring
+      MultiExchangeValidator.triggered_threshold). ARMED (60) alone does
+      not count as showing.
+    The validator writes trade_eligible/score as flat keys on the metrics
+    dict; when a symbol never reached full validation (watch-prefilter
+    path) both are absent and the symbol is not showing (fail-closed).
+    """
+    trade_eligible = metrics.get("trade_eligible") is True
+    score = _finite(metrics.get("score"))
+    showing = bool(
+        trade_eligible
+        and score is not None
+        and score >= policy.score_v2_triggered_threshold
+    )
+    return showing, {
+        "gate_enabled": bool(policy.score_v2_gate_enabled),
+        "showing": showing,
+        "trade_eligible": trade_eligible,
+        "score": score,
+        "triggered_threshold": policy.score_v2_triggered_threshold,
+    }
 
 def _anti_chase_extension(metrics: dict[str, Any]) -> float | None:
     anti = _record(metrics.get("anti_chase"))
@@ -965,6 +1003,21 @@ def build_entry_decision(
         coverage_pct=coverage_pct, direction_ok=direction_ok, timing_ok=timing >= 10.0,
         execution_ok=execution_ok, cross_ok=cross_ok, trade_plan_ok=trade_plan_ok, policy=policy,
     )
+    score_v2_showing, score_v2_evidence = _score_v2_showing(metrics, policy)
+    if (
+        policy.score_v2_gate_enabled
+        and decision in {"ENTRY_READY", "ACTIVE"}
+        and not score_v2_showing
+    ):
+        # Phase 5 AND gate: V1 AND Strict Score V2. A symbol the strict
+        # model does not show (invalid evaluation, or valid but below the
+        # triggered threshold) fails closed to NO_TRADE. The gate can only
+        # remove signals, never add them. It vetoes only the actionable
+        # transition: FORMING / LATE / NO_TRADE funnel states are preserved
+        # so the dashboard stays informative while the gate is on.
+        decision = "NO_TRADE"
+        block_reasons.append("SCORE_V2_NOT_VALID")
+        reasons.append("SCORE_V2_NOT_VALID")
     if decision == "LATE" and anti_chase_late:
         block_reasons.append("ANTI_CHASE_HARD_BLOCK")
     if decision == "ACTIVE":
@@ -1003,6 +1056,7 @@ def build_entry_decision(
         "components": components,
         "evidence_summary": _evidence_summary(metrics),
         "provider_independence": provider_independence_from_metrics(metrics),
+        "score_v2": score_v2_evidence,
         "trade_plan": trade_plan,
         "stop_distance_pct": stop_distance_pct,
         "stop_distance_cap_pct": policy.maximum_stop_distance_pct,
