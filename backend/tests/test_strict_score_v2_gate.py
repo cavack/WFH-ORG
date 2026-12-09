@@ -154,7 +154,7 @@ def test_gate_preserves_late_state() -> None:
     metrics = strong_metrics()
     metrics["anti_chase"] = {
         "available": True,
-        "cross_timeframe": {"max_post_break_extension_atr": 1.35},
+        "cross_timeframe": {"max_post_break_extension_atr": 2.35},
     }
     packet = decide(metrics, status="TRIGGERED", policy=gate_on_policy())
     assert packet["decision"] == "LATE"

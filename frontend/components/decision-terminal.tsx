@@ -199,6 +199,9 @@ function DecisionCard({ symbol, candidate }: Readonly<{ symbol: string; candidat
           </div>
         ) : null}
         {reasons.length > 0 ? <p className="mt-3 text-xs leading-5 text-slate-400">{reasons.join(" · ").replaceAll("_", " ")}</p> : null}
+        {typeof decision.execution_rejection_reason === "string" && decision.execution_rejection_reason.length > 0 ? (
+          <p className="mt-3 text-xs leading-5 text-amber-200/90">Execution rejected: {decision.execution_rejection_reason}</p>
+        ) : null}
         <div className="mt-4 border-t border-slate-800 pt-3 text-xs text-slate-400">
           <p className="flex items-start gap-2"><BrainCircuit size={14} className="mt-0.5 shrink-0" /><span><b className="text-slate-300">AI advisory:</b> {advisoryView.status}{advisoryView.confidence === undefined ? "" : ` · ${number(advisoryView.confidence, 0)}%`} · {advisoryView.reasoning}</span></p>
         </div>

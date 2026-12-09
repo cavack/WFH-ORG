@@ -33,6 +33,7 @@ _DECISION_FIELDS = (
     "trade_plan",
     "block_reasons",
     "reason_codes",
+    "execution_rejection_reason",
     "provider_independence",
 )
 _AI_FIELDS = (

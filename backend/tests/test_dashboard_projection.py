@@ -97,6 +97,25 @@ def test_late_origin_survives_projection_without_fabrication():
     assert "late_origin" not in project_dashboard_candidate(source)["metrics"]["entry_decision"]
 
 
+def test_execution_rejection_reason_survives_projection_without_fabrication():
+    source = _candidate()
+    source["metrics"]["entry_decision"].update(
+        {"execution_rejection_reason": "spread above 0.3%"}
+    )
+    assert (
+        project_dashboard_candidate(source)["metrics"]["entry_decision"][
+            "execution_rejection_reason"
+        ]
+        == "spread above 0.3%"
+    )
+
+    source["metrics"]["entry_decision"].pop("execution_rejection_reason")
+    assert (
+        "execution_rejection_reason"
+        not in project_dashboard_candidate(source)["metrics"]["entry_decision"]
+    )
+
+
 def test_projection_is_bounded_relative_to_raw_candidate():
     source = _candidate()
     raw_bytes = len(json.dumps(source, separators=(",", ":")).encode())
