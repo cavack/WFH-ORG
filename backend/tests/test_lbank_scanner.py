@@ -541,6 +541,108 @@ def test_catalog_fallback_with_untimestamped_db_rows_stays_degraded(tmp_path, mo
     assert scanner.last_successful_refresh_at is None
 
 
+def test_catalog_fallback_with_future_db_timestamp_stays_degraded(tmp_path, monkeypatch):
+    """Codex P2 (PR #69, third round): a DB row whose last_seen_at is
+    later than the current wall clock (for example, after the host
+    clock is corrected backwards) must not be trusted as the refresh
+    time — that would make catalog_age negative and read as fresh for
+    the whole health window. Candidates still load, but freshness
+    stays unknown (last_successful_refresh_at None) so health reports
+    degraded."""
+    db_path = tmp_path / "catalog-fallback-future.db"
+    db = _db(db_path)
+    scanner = LBankCatalogScanner(db_adapter=db)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+
+    db.update_candidates(
+        {
+            "CACHED/USDT:USDT": {
+                "last_price": 0.2,
+                "quote_volume": 4_000_000,
+                "is_meme": True,
+                "scan_eligible": True,
+            },
+        }
+    )
+
+    # Push the stored timestamp an hour into the future, as after a
+    # host clock correction backwards.
+    future_at = time.time() + 3600.0
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE lbank_catalog SET last_seen_at = ?",
+            (future_at,),
+        )
+        conn.commit()
+
+    async def fetch():
+        return []
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", fetch)
+    asyncio.run(scanner.update_catalog())
+
+    # Candidates still load, but the future timestamp is not trusted.
+    assert set(scanner.active_candidates) == {"CACHED/USDT:USDT"}
+    assert scanner.catalog_from_cache is True
+    assert scanner.last_successful_refresh_at is None
+
+
+def test_catalog_fallback_ignores_future_timestamp_and_uses_newest_usable(tmp_path, monkeypatch):
+    """Codex P2 (PR #69, third round): when one DB row carries a future
+    last_seen_at and another carries a usable past one, the snapshot
+    must be the newest usable (past) timestamp — the future one must
+    not dominate the max."""
+    db_path = tmp_path / "catalog-fallback-future-mixed.db"
+    db = _db(db_path)
+    scanner = LBankCatalogScanner(db_adapter=db)
+    scanner.catalog_fetch_retry_delays_seconds = (0.0, 0.0)
+
+    db.update_candidates(
+        {
+            "PAST/USDT:USDT": {
+                "last_price": 0.2,
+                "quote_volume": 4_000_000,
+                "is_meme": True,
+                "scan_eligible": True,
+            },
+            "FUTURE/USDT:USDT": {
+                "last_price": 0.3,
+                "quote_volume": 5_000_000,
+                "is_meme": True,
+                "scan_eligible": True,
+            },
+        }
+    )
+
+    past_at = time.time() - 100.0
+    future_at = time.time() + 3600.0
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE lbank_catalog SET last_seen_at = ? "
+            "WHERE symbol = ?",
+            (past_at, "PAST/USDT:USDT"),
+        )
+        conn.execute(
+            "UPDATE lbank_catalog SET last_seen_at = ? "
+            "WHERE symbol = ?",
+            (future_at, "FUTURE/USDT:USDT"),
+        )
+        conn.commit()
+
+    async def fetch():
+        return []
+
+    monkeypatch.setattr(scanner, "fetch_lbank_futures_symbols", fetch)
+    asyncio.run(scanner.update_catalog())
+
+    assert set(scanner.active_candidates) == {
+        "PAST/USDT:USDT",
+        "FUTURE/USDT:USDT",
+    }
+    assert scanner.catalog_from_cache is True
+    assert scanner.last_successful_refresh_at == past_at
+
+
 def test_failed_periodic_refresh_keeps_live_candidates(tmp_path, monkeypatch):
     """Codex P2 (PR #69): a failed periodic refresh must not replace live
     candidates with DB-only projections, which drop live timestamps,

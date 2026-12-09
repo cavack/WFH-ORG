@@ -655,7 +655,11 @@ class LBankCatalogScanner:
         NULL), freshness stays unknown: last_successful_refresh_at is
         left None so the health contract reports catalog_age_seconds
         null (degraded) instead of fabricating freshness from the
-        current time.
+        current time. A last_seen_at later than the current wall clock
+        (for example, after the host clock is corrected backwards) is
+        likewise not usable: trusting it would set
+        last_successful_refresh_at in the future, make catalog_age
+        negative, and read as fresh for the whole health window.
         """
         if not self.db:
             logger.warning(
@@ -678,6 +682,11 @@ class LBankCatalogScanner:
             )
             return
 
+        # A timestamp later than the current wall clock is not usable:
+        # trusting it would set last_successful_refresh_at in the
+        # future, make catalog_age negative, and read as fresh for the
+        # whole health window. Only timestamps at or before now count.
+        now = time.time()
         snapshot_at: float | None = None
         next_active: Dict[str, Dict[str, Any]] = {}
 
@@ -693,6 +702,7 @@ class LBankCatalogScanner:
                     last_seen,
                     bool,
                 )
+                and float(last_seen) <= now
             ):
                 snapshot_at = (
                     float(last_seen)
