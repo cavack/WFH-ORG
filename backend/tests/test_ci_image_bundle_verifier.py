@@ -165,6 +165,20 @@ def test_ci_recording_step_derives_digests_from_saved_bundle_not_image_id() -> N
     )
 
 
+def test_ci_verifies_image_healthcheck_prerequisites() -> None:
+    """Guard the frontend healthcheck: wget must exist in the built image."""
+    frontend_dockerfile = (ROOT / "frontend" / "Dockerfile").read_text(encoding="utf-8")
+    assert "apt-get install -y --no-install-recommends wget" in frontend_dockerfile
+    container_job = CI_WORKFLOW.read_text(encoding="utf-8").split(
+        "\n  container-validation:\n", maxsplit=1
+    )[1].split("\n  repository-hygiene:\n", maxsplit=1)[0]
+    assert "docker run --rm waterfallhunter-frontend which wget" in container_job
+    assert (
+        'docker run --rm waterfallhunter-waterfall-backend /opt/venv/bin/python -c "import urllib.request"'
+        in container_job
+    )
+
+
 def test_bundle_verifier_accepts_portable_config_digest_and_revision(tmp_path: Path) -> None:
     """Accept a bundle whose config digest and revision match CI evidence."""
     revision = "a" * 40

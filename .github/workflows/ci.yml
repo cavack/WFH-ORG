@@ -102,6 +102,11 @@ jobs:
             --build-arg BUILD_DATE="$BUILD_DATE" \
             --build-arg VERSION="$GITHUB_REF_NAME" \
             waterfall-backend frontend watchdog
+      - name: Verify image healthcheck prerequisites
+        run: |
+          docker run --rm waterfallhunter-frontend which wget
+          docker run --rm waterfallhunter-waterfall-backend /opt/venv/bin/python -c "import urllib.request"
+          docker run --rm waterfallhunter-watchdog sh -c "command -v date && command -v stat"
       - name: Materialize tracked-source manifest for artifact tests
         run: git ls-files > .wfh-source-manifest
       - name: Test the exact backend artifact family
