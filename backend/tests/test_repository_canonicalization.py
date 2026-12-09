@@ -127,7 +127,9 @@ def test_ollama_is_only_an_observational_advisory_dependency() -> None:
     observational advisory provider in the config, the AI veto module, and
     the compose service definition; it must not appear anywhere else in the
     production tree (in particular never in the decision/signal path and
-    never as a live-trading enabler).
+    never as a live-trading enabler). The README is the single documentation
+    exception: it may name the external ollama_data volume in the quick-start
+    setup step, and nothing else about Ollama.
     """
     tracked = _tracked_files()
     active = [
@@ -142,6 +144,8 @@ def test_ollama_is_only_an_observational_advisory_dependency() -> None:
         "docker-compose.yml",
         "backend/src/waterfallhunter/config.py",
         "backend/src/waterfallhunter/core/ai_veto.py",
+        # README documents the external-volume setup step only.
+        "README.md",
     }
     offenders: list[str] = []
     for rel in active:
@@ -155,6 +159,13 @@ def test_ollama_is_only_an_observational_advisory_dependency() -> None:
         if "ollama" in text:
             offenders.append(rel)
     assert offenders == []
+
+    # The README exception is narrow: every Ollama mention there must be
+    # about the ollama_data volume setup step, not a runtime dependency.
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for line in readme.splitlines():
+        if "ollama" in line.lower():
+            assert "ollama_data" in line.lower(), line
 
 
 def test_tracked_files_can_use_export_manifest_without_git(tmp_path: Path) -> None:
