@@ -2316,7 +2316,7 @@ def _project_entry_decision_freshness(
         projected_metrics["entry_decision"] = explicit_expiry
         return projected_metrics
 
-    policy = EntryDecisionPolicy()
+    policy = EntryDecisionPolicy(score_v2_gate_enabled=settings.score_v2_gate_enabled)
     analysis_age = analysis_age_seconds if isinstance(analysis_age_seconds, (int, float)) else None
     reference_age = reference_age_seconds if isinstance(reference_age_seconds, (int, float)) else None
     freshness_expired = bool(
@@ -3508,6 +3508,7 @@ async def evaluate_candidate(
         evaluated_at=decision_now,
         analysis_age_seconds=causal_age_seconds(decision_now_precise, analysis_observed_at),
         reference_age_seconds=reference_age,
+        policy=EntryDecisionPolicy(score_v2_gate_enabled=settings.score_v2_gate_enabled),
         lifecycle_id=int(data.get("lifecycle_id") or 1),
         previous_decision=previous_entry_decision,
         suppressed=bool(suppression_block_reasons),

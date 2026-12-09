@@ -15,6 +15,12 @@ class Settings(BaseSettings):
     # Safety boundary: WaterfallHunter remains SIGNAL_ONLY and never places orders.
     live_trading_enabled: bool = False
 
+    # Strict Score V2 AND gate (Phase 5). Default OFF: the gate must not
+    # silently change live decisions before the evidence pipeline flows
+    # post-deploy. Activation is a separate explicit decision; turning it
+    # on only ever removes signals, never adds them.
+    score_v2_gate_enabled: bool = False
+
     # Temporary, explicitly versioned signal-discovery profile. It never
     # enables order placement and its outcomes remain calibration-pending.
     experimental_pretrigger_enabled: bool = False
