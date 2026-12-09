@@ -35,11 +35,10 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/package-lock.json ./package-lock.json
 COPY --from=builder /app/next.config.js ./next.config.js
 
-# The frontend healthcheck uses wget; the pinned node image is not
-# guaranteed to ship it, so install it explicitly in the production stage.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends wget \
- && rm -rf /var/lib/apt/lists/*
+# The frontend healthcheck uses wget; the pinned node image is Alpine-based
+# and is not guaranteed to ship it, so install it explicitly in the
+# production stage.
+RUN apk add --no-cache wget
 
 RUN mkdir -p /app/.next/cache && chown -R node:node /app
 
