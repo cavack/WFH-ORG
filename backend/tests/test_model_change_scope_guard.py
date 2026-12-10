@@ -10,11 +10,17 @@ that commit's parent is not available there.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("git") is None,
+    reason="git binary required for throwaway-repo fixtures",
+)
 
 REPO = Path(__file__).resolve().parents[2]
 GUARD = REPO / "scripts" / "verify_model_change_scope.py"
@@ -239,3 +245,34 @@ def test_manifest_parameter_change_is_checked(model_repo: Path) -> None:
 
     assert rc == 2
     assert "not scoped model:" in out
+
+
+def test_pr_merge_commit_is_not_flagged(model_repo: Path) -> None:
+    # CI checks out the pull-request merge commit, whose diff against its
+    # first parent is the whole branch. The merge commit itself introduces
+    # no change, so the guard must skip it; the branch commit underneath
+    # is checked on its own. Regression: PR #73's first CI run flagged
+    # the merge commit "Merge cf7309c... into eb0a6d67..." for the
+    # manifest change it merely combined.
+    base = _git(model_repo, "rev-parse", "HEAD")
+    default_branch = _git(model_repo, "branch", "--show-current")
+    _git(model_repo, "checkout", "-q", "-b", "feature")
+    _change_parameter(model_repo)
+    _touch_ledger(model_repo)
+    _commit(model_repo, "model(entry): anti-chase 2.0 -> 1.5 ATR")
+    _git(model_repo, "checkout", "-q", default_branch)
+    _git(
+        model_repo,
+        "merge",
+        "-q",
+        "--no-ff",
+        "-m",
+        "Merge branch 'feature' into master",
+        "feature",
+    )
+    head = _git(model_repo, "rev-parse", "HEAD")
+
+    rc, out = _run_guard(model_repo, base, head)
+
+    assert rc == 0
+    assert "OK" in out

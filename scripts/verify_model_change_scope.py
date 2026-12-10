@@ -29,6 +29,12 @@ change and is not constrained. The parameter test is deliberately
 line-based: a changed ``+``/``-`` diff line that names a decision
 parameter (policy field, gate comparison, gates_pass, or manifest key).
 
+Merge commits are skipped: they introduce no change of their own, they
+only combine branch commits that are checked individually. This matters
+because CI checks out the pull-request merge commit, whose diff against
+its first parent is the whole branch -- without the skip, the merge
+commit itself would false-positive on every model-parameter PR.
+
 Usage:
     python scripts/verify_model_change_scope.py [--base <ref>] [--head <ref>]
 
@@ -127,7 +133,7 @@ def _git(repo_root: Path, *args: str) -> str:
 
 
 def _commits(repo_root: Path, base: str, head: str) -> list[tuple[str, str]]:
-    output = _git(repo_root, "log", "--format=%H %s", f"{base}..{head}")
+    output = _git(repo_root, "log", "--no-merges", "--format=%H %s", f"{base}..{head}")
     commits: list[tuple[str, str]] = []
     for line in output.splitlines():
         if not line.strip():
